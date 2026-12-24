@@ -1,0 +1,55 @@
+namespace bviewmd
+
+priv fn sample_toc() -> Vec<TocEntry> {
+    outline("# Title\n\n## Install `npm`\n\n### Linux\n\n## Usage\n")
+}
+
+test "outline keeps levels, plain text and parents" {
+    let toc = sample_toc()
+    assert toc.len() == 4
+    assert toc[1].text == "Install npm"
+    assert toc[0].parent == NO_HEADING
+    assert toc[1].parent == 0
+    assert toc[2].parent == 1
+    assert toc[3].parent == 0
+    assert has_children(toc, 1)
+    assert !has_children(toc, 2)
+}
+
+test "collapsing an entry hides its subtree only" {
+    let toc = sample_toc()
+    let one_closed: Vec<bool> = [true, false, true, true]
+    let root_closed: Vec<bool> = [false, true, true, true]
+    assert visible_entries(toc, one_closed) == [0, 1, 3]
+    assert visible_entries(toc, root_closed) == [0]
+}
+
+test "current heading is the last one at the fold, with its ancestor rows" {
+    let toc = sample_toc()
+    let rows: Vec<u64> = [0, 10, 20, 30]
+    assert resolve_current(toc, rows, 0) == (0, 0)
+    // Install (row 10) holds 1 overlay row; Linux (row 20) is current once top + 1 + slack reaches it.
+    assert resolve_current(toc, rows, 17) == (1, 1)
+    assert resolve_current(toc, rows, 18) == (2, 2)
+    // Title and Install are above the viewport; Linux itself is still in view.
+    assert sticky_rows(toc, rows, 2, 18, 2, 9) == [0, 1]
+    // Once Linux scrolls off, it joins the stack.
+    assert sticky_rows(toc, rows, 2, 25, 2, 9) == [0, 1, 2]
+}
+
+test "a document without an H1 gets the file-label row" {
+    let toc = outline("## A\n\n### B\n")
+    let rows: Vec<u64> = [0, 10]
+    assert offset_for(toc, 1) == 2
+    assert sticky_rows(toc, rows, 1, 12, 2, 9) == [NO_HEADING, 0, 1]
+    assert sticky_rows(toc, rows, 0, 0, 0, 9).is_empty()
+}
+
+test "sidebar width fits visible rows within 16 and 40 percent" {
+    let toc = sample_toc()
+    assert toc_width(toc, [true, true, true, true], 100) == 18
+    assert toc_width(toc, [true, false, true, true], 100) == 18
+    assert toc_width(outline("# A\n"), [true], 100) == 16
+    let wide = outline("# A heading that is far too long for any sidebar\n")
+    assert toc_width(wide, [true], 100) == 40
+}

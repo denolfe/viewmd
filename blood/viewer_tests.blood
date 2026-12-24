@@ -6,6 +6,20 @@ priv fn sample_viewer() -> Viewer {
     Viewer.new(move src)
 }
 
+/// Title, then Install and Usage (with Keys under it), each section 20 paragraphs long.
+priv fn sectioned_viewer() -> Viewer {
+    let src = "# Title\n\n"
+    for name in ["Install", "Usage"] {
+        src.push("## $name\n\n")
+        for i in 0..20u64 { src.push("$name para $i\n\n") }
+        if name == "Usage" {
+            src.push("### Keys\n\n")
+            for i in 0..20u64 { src.push("Keys para $i\n\n") }
+        }
+    }
+    Viewer.new(move src, "docs/guide.md")
+}
+
 priv fn key(code: u32) -> terminal.Event {
     terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }
 }
@@ -31,4 +45,79 @@ test "j, G and g move the viewport" {
     assert s.top == 0
     assert on_key(mut s, key('k')) is .None
     assert on_key(mut s, key('q')) is .Quit
+}
+
+test "the TOC sits on the right and the status line names the file" {
+    let s = sectioned_viewer()
+    let app = tui.TestApp.new<u8>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    let row = app.row(1)
+    assert row.contains("▾ Title")
+    assert row.find("▾ Title")? > 40
+    assert app.row(19).contains(" bviewmd  guide.md")
+}
+
+test "scrolling past a heading pins its ancestors over the content" {
+    let s = sectioned_viewer()
+    let app = tui.TestApp.new<u8>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    for _ in 0..60u64 { let _ = on_key(mut s, key('j')) }
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.row(0) == "   Title"
+    assert app.row(1).contains("## Usage")
+}
+
+test "n and N jump between headings below their ancestor rows" {
+    let s = sectioned_viewer()
+    let app = tui.TestApp.new<u8>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert on_key(mut s, key('n')) is .Redraw
+    assert s.current() == (1, 1)
+    assert s.top == s.doc.heading_rows[1] - 2
+    let _ = on_key(mut s, key('n'))
+    let _ = on_key(mut s, key('n'))
+    assert s.current() == (3, 2)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.row(0) == "   Title"
+    assert app.row(1).contains("## Usage")
+    assert app.row(3).contains("### Keys")
+    let _ = on_key(mut s, key('N'))
+    assert s.current() == (2, 1)
+}
+
+test "Tab, j and Enter jump from the sidebar; Space collapses" {
+    let s = sectioned_viewer()
+    let app = tui.TestApp.new<u8>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert on_key(mut s, key(terminal.KEY_TAB)) is .Redraw
+    assert s.focus == .Sidebar
+    let _ = on_key(mut s, key('j'))
+    let _ = on_key(mut s, key('j'))
+    assert s.cursor == 2
+    let _ = on_key(mut s, key(' '))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("▸ Usage")
+    assert !app.contains("• Keys")
+    assert on_key(mut s, key(terminal.KEY_ENTER)) is .Redraw
+    assert s.focus == .Viewer
+    assert s.current() == (2, 1)
+}
+
+test "t hides the sidebar and widens the content; ? opens a modal help" {
+    let s = sectioned_viewer()
+    let app = tui.TestApp.new<u8>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    let narrow = s.width
+    let _ = on_key(mut s, key('t'))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert s.width > narrow
+    assert !app.contains("▾ Title")
+    assert on_key(mut s, key('?')) is .Redraw
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Keyboard Shortcuts")
+    assert app.contains("Next / prev heading")
+    assert on_key(mut s, key('j')) is .None
+    assert s.top == 0
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert !s.help
 }

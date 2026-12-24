@@ -22,9 +22,11 @@ pub struct Run {
 }
 
 /// Laid-out document: rows of styled runs. Row `i` owns `runs[line_starts[i]..line_starts[i + 1]]`.
+/// `heading_rows[k]` is the first row of the `k`th heading, in `outline` order.
 pub struct Doc {
     runs: Vec<Run>,
     line_starts: Vec<u64>,
+    heading_rows: Vec<u64> = [],
 }
 
 pub fn Doc.line_count(d: Doc) -> u64 {

@@ -44,7 +44,7 @@ pub fn main() -> u8 {
                 std.sys.IoError { .. } => 1,
             }
         }
-        run_viewer(move src)
+        run_viewer(move src, a.path)
     }
 }
 
@@ -62,23 +62,36 @@ priv fn render_width() -> u64 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } 
     }
 }
 
-priv fn run_viewer(move src: str) -> u8 needs { std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+/// Runs the TUI until quit. `e` leaves the TUI, runs the editor, reloads the file, and
+/// starts a fresh runtime, since a `Runtime` serves one `tui.run`.
+priv fn run_viewer(move src: str, path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
     let config = tui.RunConfig { title: "bviewmd", mouse: false }
-    let (cols, rows) = match (try std.os.term_winsize(1)) {
-        .Ok(w) => (w.cols, w.rows),
-        .Err(_) => (80u16, 24u16),
-    }
-    let rt = tui.Runtime.new<u8>(cols, rows, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<u8>(1)
     defer std.sync.Channel.release(inbox)
-    let state = Viewer.new(move src)
-    let status = tui.run(
-        mut rt, mut state, config, wake, inbox,
-        { mut s, mut v => draw(mut s, mut v) },
-        { _, move _ => tui.Action.None },
-        { mut s, ev, _ => on_key(mut s, ev) },
-    )
-    if status == 0 { 0 } else { 1 }
+    let state = Viewer.new(move src, path)
+    while true {
+        let (cols, rows) = match (try std.os.term_winsize(1)) {
+            .Ok(w) => (w.cols, w.rows),
+            .Err(_) => (80u16, 24u16),
+        }
+        let rt = tui.Runtime.new<u8>(cols, rows, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw(mut s, mut v) },
+            { _, move _ => tui.Action.None },
+            { mut s, ev, _ => on_key(mut s, ev) },
+        )
+        if status != 0 { return 1 }
+        if !state.edit { return 0 }
+        state.edit = false
+        state.notice = open_editor(path)
+        let fresh = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => state.src.clone(),
+            std.Malformed { .. } => state.src.clone(),
+        }
+        state.reload(move fresh)
+    }
+    0
 }

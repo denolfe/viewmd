@@ -18,7 +18,7 @@ priv const ANSI_GRAY: u8 = 8u8
 pub fn layout(src: str, width: u64) -> Doc {
     let b = Builder { width: std.num.max(width, 20) }
     md.parse_events(src, .Gfm) { batch, mut sc => lay_batch(mut b, batch, mut sc) }
-    Doc { runs: move b.runs, line_starts: move b.line_starts }
+    Doc { runs: move b.runs, line_starts: move b.line_starts, heading_rows: move b.heading_rows }
 }
 
 /// Container state saved on `Quote`/`Item` and restored on their end events.
@@ -41,6 +41,7 @@ priv struct Builder {
     first: bool = true,
     frames: Vec<Frame> = [],
     syntax_spans: Vec<syntax.Span> = [],
+    heading_rows: Vec<u64> = [],
 }
 
 priv fn lay_batch(mut b: Builder, batch: md.Batch, mut sc: md.Inlines) {
@@ -122,6 +123,7 @@ priv fn lay_heading(mut b: Builder, level: u64, text: [u8], mut sc: md.Inlines) 
     let segs: Vec<Run> = []
     if level > 1 { segs.push(Run { text: "${"#".repeat(level)} ", pen: Pen { fg: ANSI_CYAN, dim: true } }) }
     segs.append_move(inline_runs(mut sc, text, pen, false))
+    b.heading_rows.push(b.line_starts.len() - 1)
     b.wrap(segs)
 }
 

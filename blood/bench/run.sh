@@ -31,15 +31,19 @@ for f in README.md "$work/large.md"; do
   done
 done
 
-echo "## Interactive: first paint, $KEYS-key j burst + q, q only (ms); peak RSS (bytes)"
-for f in README.md "$work/large.md"; do
-  case $f in README.md) marker="An interactive terminal" ;; *) marker="Paragraph 1 with" ;; esac
-  for t in "$VIEWMD" "$BVIEWMD"; do
-    i=1
-    while [ "$i" -le "$RUNS" ]; do
-      r=$(expect "$bench/interactive.exp" "$work/rss" "$KEYS" "$marker" "$t $f")
-      echo "$t $(basename "$f") $r rss=$(awk '/maximum resident/ {print $1}' "$work/rss.burst")"
-      i=$((i + 1))
+# `j` scrolls a line; `n` jumps to the next heading, so every press moves the current heading,
+# the sticky rows and the TOC highlight.
+for key in j n; do
+  echo "## Interactive ($key): first paint, $KEYS-key $key burst + q, q only (ms); peak RSS (bytes)"
+  for f in README.md "$work/large.md"; do
+    case $f in README.md) marker="An interactive terminal" ;; *) marker="Paragraph 1 with" ;; esac
+    for t in "$VIEWMD" "$BVIEWMD"; do
+      i=1
+      while [ "$i" -le "$RUNS" ]; do
+        r=$(expect "$bench/interactive.exp" "$work/rss" "$KEYS" "$marker" "$t $f" "$key")
+        echo "$t $(basename "$f") $r rss=$(awk '/maximum resident/ {print $1}' "$work/rss.burst")"
+        i=$((i + 1))
+      done
     done
   done
 done

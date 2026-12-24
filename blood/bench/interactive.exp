@@ -1,12 +1,13 @@
 #!/usr/bin/expect -f
-# usage: interactive.exp RSS_PREFIX KEYS MARKER CMD
-# Session 1: time to first paint, then KEYS `j` presses and `q` sent in one burst until exit.
+# usage: interactive.exp RSS_PREFIX KEYS MARKER CMD [KEY]
+# Session 1: time to first paint, then KEYS presses of KEY (default `j`) and `q` in one burst until exit.
 # Session 2: `q` only, to show the quit cost inside the burst time.
 # Peak RSS of each session goes to RSS_PREFIX.burst / RSS_PREFIX.quit (from /usr/bin/time -l).
 set rss [lindex $argv 0]
 set keys [lindex $argv 1]
 set marker [lindex $argv 2]
 set cmd [lindex $argv 3]
+set key [expr {[llength $argv] > 4 ? [lindex $argv 4] : "j"}]
 set timeout 60
 set stty_init "rows 40 cols 100"
 log_user 0
@@ -27,7 +28,7 @@ proc open_app {cmd marker rss_file} {
 
 set first [open_app $cmd $marker "$rss.burst"]
 set t0 [clock milliseconds]
-send [string repeat "j" $keys]
+send [string repeat $key $keys]
 send "q"
 expect eof
 set burst [expr {[clock milliseconds] - $t0}]

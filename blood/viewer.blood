@@ -1,68 +1,426 @@
 namespace bviewmd
 
-/// Interactive scroll state. `doc` is rendered at `width`; `height` is the last drawn viewport.
+/// Widest content column, matching viewmd's default `width`.
+priv const CONTENT_MAX: u64 = 100
+/// Columns right of the content that viewmd gives to its scrollbar and gutter.
+priv const VIEWER_OVERHEAD: u64 = 2
+priv const WRAP_INSET: u64 = 2
+/// Help key column, so descriptions line up.
+priv const HELP_KEY_COL: u64 = 12
+/// Below this width the help panel uses one column.
+priv const HELP_TWO_COLUMN_MIN: u64 = 72
+priv const HELP_TITLE: str = "Keyboard Shortcuts"
+
+priv const RGB_FG: u32 = 0xd4d4d4u32
+priv const RGB_MUTED: u32 = 0x9d9d9du32
+priv const RGB_HEADING: u32 = 0x11a8cdu32
+priv const RGB_H1_BG: u32 = 0x2472c8u32
+priv const RGB_H1_FG: u32 = 0x000000u32
+priv const RGB_BORDER: u32 = 0x666666u32
+priv const RGB_STICKY_BG: u32 = 0x2d2d2du32
+priv const RGB_TOC_CURRENT: u32 = 0xe5e5e5u32
+priv const RGB_TOC_FOCUS_BG: u32 = 0x264f78u32
+priv const RGB_ERROR_BG: u32 = 0xf14c4cu32
+
+/// Interactive state. `doc` is laid out at `width`; `height` is the viewport (screen minus the
+/// status line). `pinned` is the heading a jump parked at the fold; any scroll clears it.
 pub struct Viewer {
     src: str,
+    path: str = "",
+    label: str = "",
+    toc: Vec<TocEntry> = [],
+    expanded: Vec<bool> = [],
     doc: Doc,
-    width: u16 = 0u16,
-    height: u16 = 0u16,
+    width: u64 = 0,
+    height: u64 = 0,
     top: u64 = 0,
+    focus: Focus = Focus.Viewer,
+    toc_visible: bool = true,
+    help: bool = false,
+    cursor: u64 = NO_HEADING,
+    pinned: u64 = NO_HEADING,
+    toc_top: u64 = 0,
+    /// Set by `e`: the run loop leaves the TUI, opens the editor, then reloads.
+    edit: bool = false,
+    /// Error shown in the status line until the next key.
+    notice: str = "",
 }
 
-pub fn Viewer.new(move src: str) -> Viewer {
-    Viewer { src, doc: Doc { runs: [], line_starts: [0] } }
+pub fn Viewer.new(move src: str, path: str = "") -> Viewer {
+    let toc = outline(src)
+    let expanded: Vec<bool> = []
+    for _ in 0..toc.len() { expanded.push(true) }
+    Viewer { src, path: path.clone(), label: basename(path), toc, expanded, doc: Doc { runs: [], line_starts: [0] } }
 }
 
-pub fn Viewer.max_top(s: Viewer) -> u64 {
-    let n = s.doc.line_count()
-    let h = s.height.to_u64()
-    if n > h { n - h } else { 0 }
-}
-
-/// Draws only the lines inside the viewport. Re-renders the markdown when the width changes.
-pub fn draw(mut s: Viewer, mut v: tui.View<u8>) {
-    let w = v.width()
-    if w != s.width {
-        s.doc = layout(s.src, w.to_u64())
-        s.width = w
+/// Swaps in edited source. Keeps the scroll position; the next draw lays it out again.
+pub fn Viewer.reload(mut s: Viewer, move src: str) {
+    let toc = outline(src)
+    if toc.len() != s.toc.len() {
+        s.expanded.clear()
+        for _ in 0..toc.len() { s.expanded.push(true) }
+        s.cursor = NO_HEADING
     }
-    s.height = v.height()
+    s.src = src
+    s.toc = toc
+    s.width = 0
+    s.pinned = NO_HEADING
+}
+
+/// Last scroll row. A tail below the content lets the last heading reach the fold.
+pub fn Viewer.max_top(s: Viewer) -> u64 {
+    let reserve = if s.toc.is_empty() { 0 } else { offset_for(s.toc, s.toc.len() - 1) }
+    let tail = if s.height > reserve + 1 { s.height - reserve - 1 } else { 0 }
+    let total = s.doc.line_count() + tail
+    if total > s.height { total - s.height } else { 0 }
+}
+
+/// Current heading and the overlay height it implies.
+pub fn Viewer.current(s: Viewer) -> (u64, u64) {
+    if s.toc.is_empty() || s.doc.heading_rows.len() != s.toc.len() { return (NO_HEADING, 0) }
+    if s.pinned != NO_HEADING { return (s.pinned, offset_for(s.toc, s.pinned)) }
+    resolve_current(s.toc, s.doc.heading_rows, s.top)
+}
+
+/// Draws content, sticky rows, the TOC sidebar on the right, the help panel and the status line.
+pub fn draw(mut s: Viewer, mut v: tui.View<u8>) {
+    let term_w = v.width().to_u64()
+    let term_h = v.height().to_u64()
+    s.height = if term_h > 1 { term_h - 1 } else { 1 }
+    let has_toc = !s.toc.is_empty()
+    let shown = has_toc && s.toc_visible
+    let full_toc_w = if has_toc { toc_width(s.toc, s.expanded, term_w) } else { 0 }
+    let toc_w = if shown { full_toc_w } else { 0 }
+    let cap = if has_toc && !shown { CONTENT_MAX + full_toc_w } else { CONTENT_MAX }
+    let column = if term_w > toc_w + VIEWER_OVERHEAD { term_w - toc_w - VIEWER_OVERHEAD } else { 1 }
+    let content_w = std.num.min(cap, column)
+    // viewmd wraps 2 columns inside its content box.
+    let wrap_w = if content_w > WRAP_INSET { content_w - WRAP_INSET } else { 1 }
+    if wrap_w != s.width { s.relayout(wrap_w) }
     s.top = std.num.min(s.top, s.max_top())
-    let end = std.num.min(s.top + s.height.to_u64(), s.doc.line_count())
+
+    let (cur, offset) = s.current()
+    let sticky = sticky_rows(s.toc, s.doc.heading_rows, cur, s.top, offset, s.height)
+    let help_lines = if s.help { help_columns(term_w) } else { [] }
+    let help_h = if s.help { std.num.min(help_height(help_lines), s.height) } else { 0 }
+    let main_h = s.height - help_h
     v.col(tui.Box.fill()) { mut v =>
-        for i in s.top..end {
-            let (from, to) = s.doc.line_range(i)
-            v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v =>
-                for r in from..to {
-                    let run = s.doc.runs[r]
-                    v.span(run.text, style_of(run.pen))
+        v.row(tui.Box { width: tui.Sizing.fill(), height: tui.Sizing.fixed(main_h.to_u16()) }) { mut v =>
+            v.col(tui.Box { width: tui.Sizing.fixed((content_w + VIEWER_OVERHEAD).to_u16()), height: tui.Sizing.fill() }) { mut v =>
+                draw_content(s, mut v, sticky, main_h, content_w + 1)
+            }
+            if shown {
+                v.col(tui.Box { width: tui.Sizing.fixed(toc_w.to_u16()), height: tui.Sizing.fill(), padding: tui.Insets { top: 1u8, left: 1u8, right: 1u8 } }) { mut v =>
+                    draw_toc(mut s, mut v, cur, if main_h > 1 { main_h - 1 } else { 0 }, toc_w - 2)
+                }
+            }
+        }
+        if help_h > 0 { draw_help(mut v, help_lines, help_h, term_w) }
+        draw_status(s, mut v, term_w)
+    }
+}
+
+/// Decodes one key and applies it. Returns `.Quit`, `.Redraw` or `.None`.
+pub fn on_key(mut s: Viewer, ev: terminal.Event) -> tui.Action {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    let had_notice = !s.notice.is_empty()
+    s.notice = ""
+    let act = s.apply(map_key(code, mods, s.focus, s.help))
+    if had_notice && act is .None { .Redraw } else { act }
+}
+
+pub fn Viewer.apply(mut s: Viewer, act: Act) -> tui.Action {
+    let page = if s.height > 3 { s.height - 2 } else { 1 }
+    let half = std.num.max(page / 2, 1)
+    match act {
+        .Quit => .Quit,
+        .Noop => .None,
+        .Line { down } => s.scroll_by(1, down),
+        .Page { down } => s.scroll_by(page, down),
+        .Half { down } => s.scroll_by(half, down),
+        .Top => s.scroll_to(0),
+        .Bottom => s.scroll_to(s.max_top()),
+        .NextHeading => s.step_heading(true),
+        .PrevHeading => s.step_heading(false),
+        .FocusSidebar => {
+            if s.toc.is_empty() || !s.toc_visible { return .None }
+            if s.cursor == NO_HEADING { s.cursor = 0 }
+            s.focus = .Sidebar
+            .Redraw
+        },
+        .FocusViewer => {
+            s.focus = .Viewer
+            .Redraw
+        },
+        .TocUp => s.move_cursor(false),
+        .TocDown => s.move_cursor(true),
+        .TocToggle => {
+            if s.cursor == NO_HEADING { return .None }
+            s.expanded[s.cursor] = !s.expanded[s.cursor]
+            .Redraw
+        },
+        .TocSelect => {
+            if s.cursor == NO_HEADING { return .None }
+            s.jump(s.cursor)
+            s.focus = .Viewer
+            .Redraw
+        },
+        .ToggleToc => {
+            if s.toc_visible && s.focus == .Sidebar { s.focus = .Viewer }
+            s.toc_visible = !s.toc_visible
+            .Redraw
+        },
+        .ToggleHelp => {
+            s.help = !s.help
+            .Redraw
+        },
+        .OpenEditor => {
+            if s.path.is_empty() { return .None }
+            s.edit = true
+            .Quit
+        },
+    }
+}
+
+/// Parks heading `i` just below its ancestor rows.
+pub fn Viewer.jump(mut s: Viewer, i: u64) {
+    let row = s.doc.heading_rows[i]
+    let lift = PIN_TOP_OFFSET + offset_for(s.toc, i)
+    s.top = std.num.min(if row > lift { row - lift } else { 0 }, s.max_top())
+    s.pinned = i
+}
+
+/// Lays out at width `w`, keeping the current heading at the same screen row.
+priv fn Viewer.relayout(mut s: Viewer, w: u64) {
+    let (cur, _) = s.current()
+    let old_row = if cur != NO_HEADING { s.doc.heading_rows[cur] } else { 0 }
+    s.doc = layout(s.src, w)
+    s.width = w
+    if cur == NO_HEADING || s.doc.heading_rows.len() != s.toc.len() { return }
+    let row = s.doc.heading_rows[cur]
+    s.top = if s.top >= old_row { row + (s.top - old_row) } else { row - std.num.min(row, old_row - s.top) }
+}
+
+priv fn Viewer.scroll_by(mut s: Viewer, n: u64, down: bool) -> tui.Action {
+    if down { s.scroll_to(std.num.min(s.top + n, s.max_top())) } else { s.scroll_to(if s.top > n { s.top - n } else { 0 }) }
+}
+
+/// A clamped no-op scroll leaves the pinned heading alone, as viewmd does.
+priv fn Viewer.scroll_to(mut s: Viewer, top: u64) -> tui.Action {
+    if top == s.top { return .None }
+    s.top = top
+    s.pinned = NO_HEADING
+    .Redraw
+}
+
+priv fn Viewer.step_heading(mut s: Viewer, down: bool) -> tui.Action {
+    let n = s.toc.len()
+    if n == 0 { return .None }
+    let (cur, _) = s.current()
+    let next = if cur == NO_HEADING {
+        if down { 0 } else { n - 1 }
+    } else if down {
+        std.num.min(cur + 1, n - 1)
+    } else if cur > 0 {
+        cur - 1
+    } else {
+        0
+    }
+    s.jump(next)
+    .Redraw
+}
+
+priv fn Viewer.move_cursor(mut s: Viewer, down: bool) -> tui.Action {
+    let vis = visible_entries(s.toc, s.expanded)
+    if vis.is_empty() { return .None }
+    let at = index_in(vis, s.cursor)
+    let idx = if at == NO_HEADING { 0 } else { at }
+    let ni = if down { std.num.min(idx + 1, vis.len() - 1) } else if idx > 0 { idx - 1 } else { 0 }
+    s.cursor = vis[ni]
+    .Redraw
+}
+
+priv fn draw_content(s: Viewer, mut v: tui.View<u8>, sticky: Vec<u64>, rows: u64, sticky_w: u64) {
+    let n = s.doc.line_count()
+    for r in 0..rows {
+        if r < sticky.len() {
+            draw_sticky_row(s, mut v, sticky[r], sticky_w)
+            continue
+        }
+        let i = s.top + r
+        if i >= n { return }
+        let (from, to) = s.doc.line_range(i)
+        v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v =>
+            for k in from..to {
+                let run = s.doc.runs[k]
+                v.span(run.text, style_of(run.pen))
+            }
+        }
+    }
+}
+
+/// One overlay row: an H1 (or the file label) as a pill, deeper ancestors as `## text`.
+priv fn draw_sticky_row(s: Viewer, mut v: tui.View<u8>, id: u64, w: u64) {
+    let bg = tui.Color.hex(RGB_STICKY_BG)
+    let avail = if w > 4 { w - 4 } else { 0 }
+    let is_pill = id == NO_HEADING || s.toc[id].level == 1
+    let text = if id == NO_HEADING { s.label.clone() } else { s.toc[id].text.clone() }
+    v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v =>
+        v.span("  ", tui.Style { background: bg })
+        let used: u64 = 0
+        if is_pill {
+            let (kept, kw) = fit(" ${text} ", avail)
+            v.span(kept, tui.Style { foreground: tui.Color.hex(RGB_H1_FG), background: tui.Color.hex(RGB_H1_BG), bold: true })
+            used = kw
+        } else {
+            let (kept, kw) = fit("${"#".repeat(s.toc[id].level)} ${text}", avail)
+            v.span(kept, tui.Style { foreground: tui.Color.hex(RGB_HEADING), background: bg, bold: true })
+            used = kw
+        }
+        v.span(" ".repeat(w - std.num.min(w, used + 2)), tui.Style { background: bg })
+    }
+}
+
+/// Flat TOC with indents. The current heading is bright and bold; the cursor row is shaded
+/// while the sidebar has focus. Scrolls to keep the cursor (or the current heading) in view.
+priv fn draw_toc(mut s: Viewer, mut v: tui.View<u8>, cur: u64, rows: u64, w: u64) {
+    let vis = visible_entries(s.toc, s.expanded)
+    let is_focused = s.focus == .Sidebar
+    let follow = index_in(vis, if is_focused { s.cursor } else { cur })
+    if follow != NO_HEADING && rows > 0 {
+        if follow < s.toc_top { s.toc_top = follow }
+        if follow >= s.toc_top + rows { s.toc_top = follow + 1 - rows }
+    }
+    if s.toc_top + rows > vis.len() { s.toc_top = if vis.len() > rows { vis.len() - rows } else { 0 } }
+    let end = std.num.min(s.toc_top + rows, vis.len())
+    for k in s.toc_top..end {
+        let i = vis[k]
+        let e = s.toc[i]
+        let is_current = i == cur
+        let bg = if is_focused && i == s.cursor { tui.Color.hex(RGB_TOC_FOCUS_BG) } else { tui.Color {} }
+        let fg = tui.Color.hex(if is_current { RGB_TOC_CURRENT } else { RGB_MUTED })
+        let marker = if !has_children(s.toc, i) { "•" } else if s.expanded[i] { "▾" } else { "▸" }
+        let (head, hw) = fit("${" ".repeat(toc_indent(e.level))}${marker} ", w)
+        let (body, bw) = fit(e.text.clone(), w - hw)
+        v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v =>
+            v.span(head, tui.Style { foreground: fg, background: bg })
+            v.span(body, tui.Style { foreground: fg, background: bg, bold: is_current })
+            v.span(" ".repeat(w - hw - bw), tui.Style { background: bg })
+        }
+    }
+}
+
+priv fn draw_status(s: Viewer, mut v: tui.View<u8>, w: u64) {
+    if !s.notice.is_empty() {
+        let bg = tui.Color.hex(RGB_ERROR_BG)
+        let (kept, kw) = fit(" ${s.notice}", w)
+        v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v =>
+            v.span(kept, tui.Style { foreground: tui.Color.hex(RGB_FG), background: bg })
+            v.span(" ".repeat(w - kw), tui.Style { background: bg })
+        }
+        return
+    }
+    v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v =>
+        v.span(" ")
+        v.span(" bviewmd ", tui.Style { foreground: tui.Color.hex(RGB_H1_FG), background: tui.Color.hex(RGB_H1_BG), bold: true })
+        if !s.label.is_empty() {
+            let (kept, _) = fit(" ${s.label}", if w > 12 { w - 12 } else { 0 })
+            v.span(kept, tui.Style { foreground: tui.Color.hex(RGB_MUTED) })
+        }
+    }
+}
+
+/// One help-panel line: a group label, a hint, or a gap (`keys` and `desc` empty).
+priv struct HelpLine {
+    keys: str,
+    desc: str,
+    is_group: bool,
+}
+
+/// Groups in display order, split into two balanced columns on wide terminals.
+priv fn help_columns(w: u64) -> Vec<Vec<HelpLine>> {
+    let all = hints()
+    let sections: Vec<Vec<HelpLine>> = []
+    for g in HINT_GROUPS {
+        let lines: Vec<HelpLine> = [HelpLine { keys: "", desc: g.clone(), is_group: true }]
+        for h in all {
+            if h.group == g { lines.push(HelpLine { keys: h.keys.clone(), desc: h.desc.clone(), is_group: false }) }
+        }
+        sections.push(lines)
+    }
+    let total: u64 = 0
+    for sec in sections { total += sec.len() }
+    let target = (total + 1) / 2
+    let cols: Vec<Vec<HelpLine>> = [[]]
+    let used: u64 = 0
+    let two = w >= HELP_TWO_COLUMN_MIN
+    for sec in sections {
+        if two && cols.len() == 1 && used >= target { cols.push([]) }
+        let c = cols.len() - 1
+        if !cols[c].is_empty() { cols[c].push(HelpLine { keys: "", desc: "", is_group: false }) }
+        if cols.len() == 1 { used += sec.len() }
+        for line in sec { cols[c].push(HelpLine { keys: line.keys.clone(), desc: line.desc.clone(), is_group: line.is_group }) }
+    }
+    cols
+}
+
+/// Title rule, a gap, the tallest column, and a bottom gap.
+priv fn help_height(cols: Vec<Vec<HelpLine>>) -> u64 {
+    let tallest: u64 = 0
+    for c in cols { tallest = std.num.max(tallest, c.len()) }
+    tallest + 3
+}
+
+/// A drawer above the status line, across the full width. It is modal, so keys only close it.
+priv fn draw_help(mut v: tui.View<u8>, cols: Vec<Vec<HelpLine>>, h: u64, w: u64) {
+    let border = tui.Style { foreground: tui.Color.hex(RGB_BORDER) }
+    let rule_n = if w > cols_of(HELP_TITLE) + 3 { w - cols_of(HELP_TITLE) - 3 } else { 0 }
+    let col_w = w / std.num.max(cols.len(), 1)
+    v.col(tui.Box { width: tui.Sizing.fill(), height: tui.Sizing.fixed(h.to_u16()) }) { mut v =>
+        v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v =>
+            v.span("━ ", border)
+            v.span(HELP_TITLE, tui.Style { foreground: tui.Color.hex(RGB_HEADING), bold: true })
+            v.span(" ${"━".repeat(rule_n)}", border)
+        }
+        v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v => v.span("") }
+        for r in 0..(h - 3) {
+            v.row(tui.Box { width: tui.Sizing.fill(), height: tui.Sizing.fixed(1) }) { mut v =>
+                for c in cols {
+                    v.rich(.{ width: tui.Sizing.fixed(col_w.to_u16()), height: tui.Sizing.fixed(1) }) { mut v =>
+                        if r < c.len() { draw_help_line(mut v, c[r]) }
+                    }
                 }
             }
         }
     }
 }
 
-/// Maps one key to a scroll change. Returns `.Quit`, `.Redraw` or `.None`.
-pub fn on_key(mut s: Viewer, ev: terminal.Event) -> tui.Action {
-    let .Key { code, mods: _, kind, .. } = ev else { return .None }
-    if kind == terminal.KEY_RELEASE { return .None }
-    let page = std.num.max(s.height.to_u64(), 1)
-    let before = s.top
-    if code == 'q' || code == terminal.KEY_ESCAPE { return .Quit }
-    if code == 'j' || code == terminal.KEY_DOWN {
-        s.top = std.num.min(s.top + 1, s.max_top())
-    } else if code == 'k' || code == terminal.KEY_UP {
-        s.top = if s.top > 0 { s.top - 1 } else { 0 }
-    } else if code == 'g' || code == terminal.KEY_HOME {
-        s.top = 0
-    } else if code == 'G' || code == terminal.KEY_END {
-        s.top = s.max_top()
-    } else if code == ' ' || code == terminal.KEY_PAGE_DOWN {
-        s.top = std.num.min(s.top + page, s.max_top())
-    } else if code == 'b' || code == terminal.KEY_PAGE_UP {
-        s.top = if s.top > page { s.top - page } else { 0 }
+priv fn draw_help_line(mut v: tui.View<u8>, line: HelpLine) {
+    v.span(" ")
+    if line.is_group {
+        v.span(line.desc, tui.Style { foreground: tui.Color.hex(RGB_MUTED), bold: true })
+        return
     }
-    if s.top != before { .Redraw } else { .None }
+    if line.keys.is_empty() { return }
+    let pad = HELP_KEY_COL - std.num.min(HELP_KEY_COL, cols_of(line.keys))
+    v.span("${line.keys}${" ".repeat(pad)}", tui.Style { foreground: tui.Color.hex(RGB_HEADING) })
+    v.span(line.desc, tui.Style { foreground: tui.Color.hex(RGB_FG) })
+}
+
+priv fn index_in(xs: Vec<u64>, x: u64) -> u64 {
+    for k in 0..xs.len() { if xs[k] == x { return k } }
+    NO_HEADING
+}
+
+priv fn basename(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    path[at..path.len()].clone()
+}
+
+priv fn cols_of(s: str) -> u64 {
+    ui.tokens.str_width_with(s, ui.tokens.WidthMethod.Unicode)
 }
 
 priv fn style_of(p: Pen) -> tui.Style {
