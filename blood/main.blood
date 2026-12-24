@@ -35,7 +35,7 @@ pub fn main() -> u8 {
             },
         }
         if a.render || !std.sys.Stdio.is_tty(1) {
-            let out = md.to_ansi(src, render_width())
+            let out = layout(src, render_width()).to_ansi()
             // A closed pipe (`bviewmd -r file | head`) is a clean exit; other write errors are not.
             return try {
                 let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?

@@ -1,0 +1,46 @@
+namespace bviewmd
+
+priv fn rows(d: Doc) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..d.line_count() { out.push(d.line_text(i)) }
+    out
+}
+
+test "wraps paragraphs without trailing blanks" {
+    let r = rows(layout("one two three four five six", 20))
+    assert r.len() == 2
+    assert r[0] == "  one two three four"
+    assert r[1] == "  five six"
+}
+
+test "boxes code with its language label" {
+    let r = rows(layout("```ts\nconst x = 1\n```", 40))
+    assert r[0] == "  ┌─ ts ──────────┐"
+    assert r[2] == "  │  const x = 1  │"
+    assert r[4] == "  └───────────────┘"
+}
+
+test "borders tables and pads to the widest cell" {
+    let r = rows(layout("| a | bb |\n|---|---:|\n| 123 | 4 |", 40))
+    assert r[0] == "  ┌─────┬────┐"
+    assert r[1] == "  │ a   │ bb │"
+    assert r[2] == "  ├─────┼────┤"
+    assert r[3] == "  │ 123 │  4 │"
+    assert r[4] == "  └─────┴────┘"
+}
+
+test "prefixes list items and quotes" {
+    let r = rows(layout("- a\n- b\n\n> q", 40))
+    assert r[0] == "  • a"
+    assert r[1] == "  • b"
+    assert r[3] == "  │ q"
+}
+
+test "highlights keywords and serializes SGR" {
+    let d = layout("```ts\nconst x = 1\n```", 40)
+    let (from, to) = d.line_range(2)
+    let found = false
+    for k in from..to { if d.runs[k].text == "const" && d.runs[k].pen.fg == 5 { found = true } }
+    assert found
+    assert d.to_ansi().contains("\x1b[0;35mconst")
+}

@@ -1,0 +1,456 @@
+namespace bviewmd
+
+/// Left margin of every row, matching viewmd's content inset.
+priv const MARGIN: str = "  "
+priv const RULE_MAX: u64 = 60
+/// Columns a code box adds around its text: border + 2 spaces on each side.
+priv const CODE_CHROME: u64 = 6
+
+priv const ANSI_RED: u8 = 1u8
+priv const ANSI_GREEN: u8 = 2u8
+priv const ANSI_YELLOW: u8 = 3u8
+priv const ANSI_BLUE: u8 = 4u8
+priv const ANSI_MAGENTA: u8 = 5u8
+priv const ANSI_CYAN: u8 = 6u8
+priv const ANSI_GRAY: u8 = 8u8
+
+/// Lays out GFM `src` into styled rows `width` columns wide.
+pub fn layout(src: str, width: u64) -> Doc {
+    let b = Builder { width: std.num.max(width, 20) }
+    md.parse_events(src, .Gfm) { batch, mut sc => lay_batch(mut b, batch, mut sc) }
+    Doc { runs: move b.runs, line_starts: move b.line_starts }
+}
+
+/// Container state saved on `Quote`/`Item` and restored on their end events.
+priv struct Frame {
+    cont: str,
+    in_list: bool,
+    first: bool,
+}
+
+/// Row builder. `lead` replaces `cont` as the prefix of the next row when `has_lead` is set
+/// (the marker row of a list item).
+priv struct Builder {
+    width: u64,
+    runs: Vec<Run> = [],
+    line_starts: Vec<u64> = [0],
+    lead: str = "",
+    cont: str = MARGIN,
+    has_lead: bool = false,
+    in_list: bool = false,
+    first: bool = true,
+    frames: Vec<Frame> = [],
+    syntax_spans: Vec<syntax.Span> = [],
+}
+
+priv fn lay_batch(mut b: Builder, batch: md.Batch, mut sc: md.Inlines) {
+    for ev in batch.events {
+        let times = match ev {
+            .Quote { count } | .EndQuote { count } | .EndList { count, .. } => count,
+            _ => 1,
+        }
+        for _ in 0..times { lay_event(mut b, ev, batch, mut sc) }
+    }
+}
+
+priv fn lay_event(mut b: Builder, ev: md.Block, batch: md.Batch, mut sc: md.Inlines) {
+    if (ev is .EndQuote { .. } | .EndItem | .EndList { .. }) {
+        if b.has_lead && !(ev is .EndQuote { .. }) {
+            b.start_row()
+            b.end_row()
+        }
+        let f = b.pop_frame()
+        b.cont = f.cont
+        b.in_list = f.in_list
+        b.first = f.first
+        return
+    }
+    if !(ev is .Item { position: .Next, .. }) {
+        if !b.first && !b.in_list { b.blank_row() }
+        b.first = false
+    }
+    match ev {
+        .Quote { .. } => {
+            b.push_frame()
+            if b.has_lead { b.lead.push("│ ") }
+            b.cont.push("│ ")
+        },
+        .Item { kind, task, .. } => {
+            b.push_frame()
+            let marker = match kind {
+                .Bullet => "• ",
+                .Ordered { start } => "$start. ",
+            }
+            let task_box = match task {
+                .Checked => "[x] ",
+                .Unchecked => "[ ] ",
+                .None => "",
+            }
+            if !b.has_lead { b.lead = b.cont.clone() }
+            b.lead.push(marker)
+            b.lead.push(task_box)
+            b.cont.push(" ".repeat(cols(marker)))
+            b.has_lead = true
+            b.in_list = true
+        },
+        .Heading { level, text } => lay_heading(mut b, level, text.slice(batch.text), mut sc),
+        .Para { text, .. } => {
+            let segs = inline_runs(mut sc, text.slice(batch.text), Pen {}, false)
+            b.wrap(segs)
+        },
+        .Rule => {
+            b.start_row()
+            b.push("─".repeat(std.num.min(b.avail(), RULE_MAX)), Pen { dim: true })
+            b.end_row()
+        },
+        .Code { info, text } => lay_code(mut b, bytes_str(info.slice(batch.text)), bytes_str(text.slice(batch.text))),
+        .Raw { text } => {
+            for line in bytes_str(text.slice(batch.text)).lines() {
+                let (kept, _) = fit(line.clone(), b.avail())
+                b.start_row()
+                b.push(kept, Pen { dim: true })
+                b.end_row()
+            }
+        },
+        .Table { text, layout } => lay_table(mut b, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, mut sc),
+        _ => (),
+    }
+}
+
+priv fn lay_heading(mut b: Builder, level: u64, text: [u8], mut sc: md.Inlines) {
+    let pen = Pen { fg: ANSI_CYAN, bold: true, underline: level == 1 }
+    let segs: Vec<Run> = []
+    if level > 1 { segs.push(Run { text: "${"#".repeat(level)} ", pen: Pen { fg: ANSI_CYAN, dim: true } }) }
+    segs.append_move(inline_runs(mut sc, text, pen, false))
+    b.wrap(segs)
+}
+
+/// Bordered code box sized to its longest line, labeled with the fence language,
+/// highlighted line by line with `pkg/syntax`.
+priv fn lay_code(mut b: Builder, info: str, text: str) {
+    let lang = first_word(info)
+    let lines = text.replace("\t", "    ").lines()
+    let widest: u64 = 0
+    for line in lines { widest = std.num.max(widest, cols(line)) }
+    let label_w = if lang.is_empty() { 0 } else { cols(lang) + 3 }
+    let max_inner = if b.avail() > CODE_CHROME { b.avail() - CODE_CHROME } else { 1 }
+    let inner = std.num.min(std.num.max(widest, label_w), max_inner)
+    let border = Pen { fg: ANSI_GRAY }
+    let fill = inner + 4
+
+    b.start_row()
+    b.push("┌", border)
+    if lang.is_empty() {
+        b.push("─".repeat(fill), border)
+    } else {
+        b.push("─ ", border)
+        b.push(lang.clone(), Pen { fg: ANSI_GRAY, bold: true })
+        b.push(" ${"─".repeat(fill - std.num.min(fill, label_w))}", border)
+    }
+    b.push("┐", border)
+    b.end_row()
+    b.code_pad_row(fill, border)
+
+    let lexer = syntax.start(lang)
+    for line in lines {
+        b.start_row()
+        b.push("│  ", border)
+        let used = b.push_highlighted(mut lexer, line, inner)
+        b.push("${" ".repeat(inner - used)}  │", border)
+        b.end_row()
+    }
+    b.code_pad_row(fill, border)
+    b.start_row()
+    b.push("└${"─".repeat(fill)}┘", border)
+    b.end_row()
+}
+
+/// Fully bordered table. Columns shrink, widest first, until the table fits the row.
+priv fn lay_table(mut b: Builder, tt: [u8], heads: [md.TableColumn], body_at: u64, mut sc: md.Inlines) {
+    let ncols = heads.len()
+    let cells: Vec<Run> = []
+    let bounds: Vec<u64> = [0]
+    let colw: Vec<u64> = []
+    for h in heads {
+        let w = add_cell(mut cells, mut bounds, inline_runs(mut sc, h.cell.slice(tt), Pen { bold: true }, true))
+        colw.push(w)
+    }
+    let spans: Vec<md.Span> = []
+    let rows: u64 = 1
+    for line in bytes_str(tt[body_at..tt.len()]).lines() {
+        let row: [u8] = line
+        md.split_table_row(row, mut spans)
+        for c in 0..ncols {
+            let segs = if c < spans.len() { inline_runs(mut sc, spans[c].slice(row), Pen {}, true) } else { [] }
+            let w = add_cell(mut cells, mut bounds, segs)
+            if w > colw[c] { colw[c] = w }
+        }
+        rows += 1
+    }
+    shrink_columns(mut colw, if b.avail() > 3 * ncols + 1 { b.avail() - 3 * ncols - 1 } else { ncols })
+
+    let border = Pen { fg: ANSI_GRAY }
+    b.table_rule(colw, "┌", "┬", "┐", border)
+    for r in 0..rows {
+        b.start_row()
+        b.push("│", border)
+        for c in 0..ncols {
+            let at = r * ncols + c
+            b.push(" ", Pen {})
+            b.push_cell(cells, bounds[at], bounds[at + 1], colw[c], heads[c].align)
+            b.push(" │", border)
+        }
+        b.end_row()
+        if r == 0 { b.table_rule(colw, "├", "┼", "┤", border) }
+    }
+    b.table_rule(colw, "└", "┴", "┘", border)
+}
+
+priv fn add_cell(mut cells: Vec<Run>, mut bounds: Vec<u64>, move segs: Vec<Run>) -> u64 {
+    let w: u64 = 0
+    for s in segs { w += cols(s.text) }
+    cells.append_move(move segs)
+    bounds.push(cells.len())
+    w
+}
+
+priv fn shrink_columns(mut colw: Vec<u64>, limit: u64) {
+    let total: u64 = 0
+    for w in colw { total += w }
+    while total > limit {
+        let widest: u64 = 0
+        for i in 1..colw.len() { if colw[i] > colw[widest] { widest = i } }
+        if colw[widest] <= 1 { return }
+        colw[widest] = colw[widest] - 1
+        total -= 1
+    }
+}
+
+/// Collects inline events as styled runs. `Break.Hard` becomes a lone `"\n"` run.
+/// Table cells parse with `parse_cell` so escaped pipes are unescaped.
+priv fn inline_runs(mut sc: md.Inlines, text: [u8], base: Pen, is_cell: bool) -> Vec<Run> {
+    let segs: Vec<Run> = []
+    let pens: Vec<Pen> = [base]
+    if is_cell {
+        sc.parse_cell(text) { ev => on_inline(mut segs, mut pens, ev) }
+    } else {
+        sc.parse(text) { ev => on_inline(mut segs, mut pens, ev) }
+    }
+    segs
+}
+
+priv fn on_inline(mut segs: Vec<Run>, mut pens: Vec<Pen>, ev: md.Inline) {
+    let top = pens[pens.len() - 1]
+    match ev {
+        .Text { text } => segs.push(Run { text: bytes_str(text), pen: top }),
+        .Code { text } => segs.push(Run { text: bytes_str(text), pen: Pen { fg: ANSI_YELLOW, ..top } }),
+        .Html { text } => segs.push(Run { text: bytes_str(text), pen: Pen { dim: true, ..top } }),
+        .Autolink { text, .. } => segs.push(Run { text: bytes_str(text), pen: Pen { fg: ANSI_BLUE, underline: true, ..top } }),
+        .Open { tag } => pens.push(match tag {
+            .Strong => Pen { bold: true, ..top },
+            .Em => Pen { italic: true, ..top },
+            .Del => Pen { strike: true, ..top },
+        }),
+        .Link { .. } => pens.push(Pen { fg: ANSI_BLUE, underline: true, ..top }),
+        .Image { .. } => {
+            segs.push(Run { text: "[image: ", pen: Pen { dim: true, ..top } })
+            pens.push(Pen { dim: true, ..top })
+        },
+        .EndImage => {
+            segs.push(Run { text: "]", pen: Pen { dim: true, ..top } })
+            pen_pop(mut pens)
+        },
+        .Close { .. } | .EndLink => pen_pop(mut pens),
+        .Break { kind } => segs.push(Run { text: if kind is .Hard { "\n" } else { " " }, pen: top }),
+    }
+}
+
+priv fn pen_pop(mut pens: Vec<Pen>) {
+    if pens.len() > 1 { pens.truncate(pens.len() - 1) }
+}
+
+priv fn Builder.avail(b: Builder) -> u64 {
+    let used = cols(b.cont)
+    if b.width > used { b.width - used } else { 1 }
+}
+
+priv fn Builder.push_frame(mut b: Builder) {
+    b.frames.push(Frame { cont: b.cont.clone(), in_list: b.in_list, first: b.first })
+    b.first = true
+}
+
+priv fn Builder.pop_frame(mut b: Builder) -> Frame {
+    try { b.frames.pop()? } catch {
+        NotFound {} => Frame { cont: MARGIN, in_list: false, first: false },
+    }
+}
+
+/// Opens a row with the pending item lead, or the continuation prefix.
+priv fn Builder.start_row(mut b: Builder) {
+    let prefix = if b.has_lead { b.lead.clone() } else { b.cont.clone() }
+    b.has_lead = false
+    b.push(prefix, Pen { dim: true })
+}
+
+priv fn Builder.end_row(mut b: Builder) {
+    b.line_starts.push(b.runs.len())
+}
+
+priv fn Builder.blank_row(mut b: Builder) {
+    b.push(b.cont.trim_end().clone(), Pen { dim: true })
+    b.end_row()
+}
+
+/// Appends `text`, merging it into the previous run of the same row when the pen matches.
+priv fn Builder.push(mut b: Builder, move text: str, pen: Pen) {
+    if text.is_empty() { return }
+    let row_start = b.line_starts[b.line_starts.len() - 1]
+    let n = b.runs.len()
+    if n > row_start && b.runs[n - 1].pen == pen {
+        b.runs[n - 1].text.push(text)
+        return
+    }
+    b.runs.push(Run { text, pen })
+}
+
+/// Greedy word wrap of `segs` to the space left after the row prefix.
+priv fn Builder.wrap(mut b: Builder, segs: Vec<Run>) {
+    let avail = b.avail()
+    b.start_row()
+    let col: u64 = 0
+    // Spaces wait until the next word fits on the same row, so wrapped rows have no trailing blank.
+    let gap = ""
+    let gap_pen = Pen {}
+    for seg in segs {
+        if seg.text == "\n" {
+            b.end_row()
+            b.start_row()
+            col = 0
+            gap = ""
+            continue
+        }
+        let s = seg.text
+        let i: u64 = 0
+        while i < s.len() {
+            let is_space = s.byte(i) == ' '
+            let j = i
+            while j < s.len() && (s.byte(j) == ' ') == is_space { j += 1 }
+            let tok = s[i..j].clone()
+            i = j
+            if is_space {
+                if col > 0 {
+                    gap = tok
+                    gap_pen = seg.pen
+                }
+                continue
+            }
+            let w = cols(tok)
+            let gw = cols(gap)
+            if col > 0 && col + gw + w > avail {
+                b.end_row()
+                b.start_row()
+                col = 0
+            } else if gw > 0 {
+                b.push(gap.clone(), gap_pen)
+                col += gw
+            }
+            gap = ""
+            b.push(tok, seg.pen)
+            col += w
+        }
+    }
+    b.end_row()
+}
+
+priv fn Builder.code_pad_row(mut b: Builder, fill: u64, border: Pen) {
+    b.start_row()
+    b.push("│${" ".repeat(fill)}│", border)
+    b.end_row()
+}
+
+/// Pushes `line` highlighted, clipped to `max` columns. Returns the columns used.
+priv fn Builder.push_highlighted(mut b: Builder, mut lexer: syntax.Lexer, line: str, max: u64) -> u64 {
+    syntax.lex_line(mut lexer, line, mut b.syntax_spans)
+    let used: u64 = 0
+    for k in 0..b.syntax_spans.len() {
+        let sp = b.syntax_spans[k]
+        if used >= max { break }
+        let (piece, w) = fit(line[sp.start..sp.end].clone(), max - used)
+        b.push(piece, tone_pen(sp.tone))
+        used += w
+    }
+    used
+}
+
+priv fn Builder.push_cell(mut b: Builder, cells: Vec<Run>, from: u64, to: u64, w: u64, align: md.Align) {
+    let content: u64 = 0
+    for k in from..to { content += cols(cells[k].text) }
+    let pad = if content < w { w - content } else { 0 }
+    let left = match align {
+        .Right => pad,
+        .Center => pad / 2,
+        _ => 0,
+    }
+    b.push(" ".repeat(left), Pen {})
+    let used: u64 = 0
+    for k in from..to {
+        if used >= w { break }
+        let (piece, pw) = fit(cells[k].text.clone(), w - used)
+        b.push(piece, cells[k].pen)
+        used += pw
+    }
+    b.push(" ".repeat(w - std.num.min(w, used + left) ), Pen {})
+}
+
+priv fn Builder.table_rule(mut b: Builder, colw: Vec<u64>, left: str, mid: str, right: str, border: Pen) {
+    b.start_row()
+    let s = left.clone()
+    for c in 0..colw.len() {
+        if c > 0 { s.push(mid) }
+        s.push("─".repeat(colw[c] + 2))
+    }
+    s.push(right)
+    b.push(s, border)
+    b.end_row()
+}
+
+priv fn tone_pen(t: syntax.Tone) -> Pen {
+    match t {
+        .Keyword => Pen { fg: ANSI_MAGENTA },
+        .StringLit => Pen { fg: ANSI_GREEN },
+        .Comment => Pen { fg: ANSI_GRAY, italic: true },
+        .Number | .Constant => Pen { fg: ANSI_YELLOW },
+        .Type => Pen { fg: ANSI_CYAN },
+        .Function => Pen { fg: ANSI_BLUE },
+        .Addition => Pen { fg: ANSI_GREEN },
+        .Deletion => Pen { fg: ANSI_RED },
+        .Info => Pen { dim: true },
+        _ => Pen {},
+    }
+}
+
+priv fn cols(s: str) -> u64 {
+    ui.tokens.str_width_with(s, ui.tokens.WidthMethod.Unicode)
+}
+
+/// Clips `s` to at most `max` columns. Returns the kept text and its width.
+priv fn fit(move s: str, max: u64) -> (str, u64) {
+    let w = cols(s)
+    if w <= max { return (s, w) }
+    let end = s.len()
+    while end > 0 && cols(s[0..end].clone()) > max { end = s.floor_char_boundary(end - 1) }
+    let kept = s[0..end].clone()
+    let kw = cols(kept)
+    (kept, kw)
+}
+
+priv fn first_word(s: str) -> str {
+    let t = s.trim()
+    let end: u64 = 0
+    while end < t.len() && t.byte(end) != ' ' && t.byte(end) != '{' { end += 1 }
+    t[0..end].clone()
+}
+
+priv fn bytes_str(bs: [u8]) -> str {
+    std.text.from_utf8_slice(bs) ?? ""
+}

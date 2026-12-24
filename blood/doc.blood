@@ -1,0 +1,88 @@
+namespace bviewmd
+
+/// No color: the terminal's default foreground or background.
+pub const INK_DEFAULT: u8 = 255u8
+
+/// Text attributes and colors for one run. Colors are ANSI 0..=15 or `INK_DEFAULT`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Pen {
+    fg: u8 = INK_DEFAULT,
+    bg: u8 = INK_DEFAULT,
+    bold: bool = false,
+    dim: bool = false,
+    italic: bool = false,
+    underline: bool = false,
+    strike: bool = false,
+}
+
+/// A stretch of text in one `Pen`.
+pub struct Run {
+    text: str,
+    pen: Pen,
+}
+
+/// Laid-out document: rows of styled runs. Row `i` owns `runs[line_starts[i]..line_starts[i + 1]]`.
+pub struct Doc {
+    runs: Vec<Run>,
+    line_starts: Vec<u64>,
+}
+
+pub fn Doc.line_count(d: Doc) -> u64 {
+    d.line_starts.len() - 1
+}
+
+/// Runs of row `i` as an index range into `d.runs`.
+pub fn Doc.line_range(d: Doc, i: u64) -> (u64, u64) {
+    (d.line_starts[i], d.line_starts[i + 1])
+}
+
+/// Plain text of row `i`, for tests.
+pub fn Doc.line_text(d: Doc, i: u64) -> str {
+    let (from, to) = d.line_range(i)
+    let s = ""
+    for r in from..to { s.push(d.runs[r].text) }
+    s
+}
+
+/// Serializes the rows as SGR-styled text, one `\n` per row.
+pub fn Doc.to_ansi(d: Doc) -> str {
+    let out = std.bytes.Bytes.with_capacity(d.runs.len() * 16)
+    for i in 0..d.line_count() {
+        let (from, to) = d.line_range(i)
+        let cur = Pen {}
+        for r in from..to {
+            let run = d.runs[r]
+            if run.pen != cur {
+                push_sgr(mut out, run.pen)
+                cur = run.pen
+            }
+            out.push_str(run.text)
+        }
+        if cur != (Pen {}) { out.push_str("\x1b[0m") }
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_sgr(mut out: std.bytes.Bytes, p: Pen) {
+    out.push_str("\x1b[0")
+    if p.bold { out.push_str(";1") }
+    if p.dim { out.push_str(";2") }
+    if p.italic { out.push_str(";3") }
+    if p.underline { out.push_str(";4") }
+    if p.strike { out.push_str(";9") }
+    if p.fg != INK_DEFAULT {
+        out.push_byte(';')
+        out.push_u64(sgr_color(p.fg, 30, 90))
+    }
+    if p.bg != INK_DEFAULT {
+        out.push_byte(';')
+        out.push_u64(sgr_color(p.bg, 40, 100))
+    }
+    out.push_byte('m')
+}
+
+priv fn sgr_color(idx: u8, base: u64, bright: u64) -> u64 {
+    let i = idx.to_u64()
+    if i < 8 { base + i } else { bright + i - 8 }
+}

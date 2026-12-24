@@ -10,7 +10,7 @@ pub struct Viewer {
 }
 
 pub fn Viewer.new(move src: str) -> Viewer {
-    Viewer { src, doc: parse_ansi("") }
+    Viewer { src, doc: Doc { runs: [], line_starts: [0] } }
 }
 
 pub fn Viewer.max_top(s: Viewer) -> u64 {
@@ -23,7 +23,7 @@ pub fn Viewer.max_top(s: Viewer) -> u64 {
 pub fn draw(mut s: Viewer, mut v: tui.View<u8>) {
     let w = v.width()
     if w != s.width {
-        s.doc = parse_ansi(md.to_ansi(s.src, w.to_u64()))
+        s.doc = layout(s.src, w.to_u64())
         s.width = w
     }
     s.height = v.height()
@@ -67,13 +67,16 @@ pub fn on_key(mut s: Viewer, ev: terminal.Event) -> tui.Action {
 
 priv fn style_of(p: Pen) -> tui.Style {
     tui.Style {
-        foreground: p.fg,
-        background: p.bg,
+        foreground: ink(p.fg),
+        background: ink(p.bg),
         bold: p.bold,
         dim: p.dim,
         italic: p.italic,
         underline: p.underline,
-        reverse: p.reverse,
         strike: p.strike,
     }
+}
+
+priv fn ink(idx: u8) -> tui.Color {
+    if idx == INK_DEFAULT { tui.Color {} } else { tui.Color.ansi(idx) }
 }
