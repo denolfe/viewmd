@@ -6,6 +6,8 @@ pub const CONTENT_MAX: u64 = 100
 priv const SEARCH_BAR_W: u64 = 28
 /// Columns right of the content: viewmd's 1-column gutter and its scrollbar.
 priv const VIEWER_OVERHEAD: u64 = 2
+/// Screens of rows the first paint lays out; the fold and the sticky rows look past the viewport.
+priv const HEAD_SCREENS: u64 = 2
 /// Help key column, so descriptions line up.
 priv const HELP_KEY_COL: u64 = 12
 /// Below this width the help panel uses one column.
@@ -29,6 +31,8 @@ pub struct Viewer {
     h1: bool = false,
     expanded: Vec<bool> = [],
     doc: Doc,
+    /// `doc` is a head layout and the run loop has not yet been asked to finish it.
+    head_pending: bool = false,
     width: u64 = 0,
     content_max: u64 = CONTENT_MAX,
     height: u64 = 0,
@@ -234,7 +238,7 @@ pub fn Viewer.max_top(s: Viewer) -> u64 {
 /// heading scroll up to the overlay that would show above it.
 /// With no heading, the tail stops with the last row at the top, where viewmd scrolls it away.
 pub fn Viewer.scroll_size(s: Viewer) -> u64 {
-    let n = s.doc.line_count()
+    let n = s.doc.scroll_rows()
     if s.toc.is_empty() { return n + (if s.height > 1 { s.height - 1 } else { 0 }) }
     let reserve = offset_for(s.toc, s.toc.len() - 1, s.h1, s.trail())
     let tail = if s.height > reserve { s.height - reserve } else { 0 }
@@ -243,7 +247,9 @@ pub fn Viewer.scroll_size(s: Viewer) -> u64 {
 
 /// Current heading and the overlay height it implies.
 pub fn Viewer.current(s: Viewer) -> (u64, u64) {
-    if s.toc.is_empty() || s.doc.heading_rows.len() != s.toc.len() { return (NO_HEADING, 0) }
+    // A head layout has the first headings only; the fold math reads just the rows it has.
+    let rows_fit = if s.doc.partial { s.doc.heading_rows.len() <= s.toc.len() } else { s.doc.heading_rows.len() == s.toc.len() }
+    if s.toc.is_empty() || !rows_fit { return (NO_HEADING, 0) }
     if s.pinned != NO_HEADING { return (s.pinned, offset_for(s.toc, s.pinned, s.h1, s.trail())) }
     resolve_current(s.toc, s.doc.heading_rows, s.top, s.h1, s.doc.front, s.trail())
 }
@@ -263,7 +269,16 @@ pub fn draw(mut s: Viewer, mut v: tui.View<u8>) {
     let cap = if has_toc && !shown { max + s.toc_w } else { max }
     let column = if term_w > toc_w + VIEWER_OVERHEAD { term_w - toc_w - VIEWER_OVERHEAD } else { 1 }
     let content_w = std.num.min(cap, column)
-    if content_w != s.width { s.relayout(content_w) }
+    if content_w != s.width {
+        // A first paint from the top needs only the rows on screen; the run loop finishes the rest.
+        if s.width == 0 && s.top == 0 && s.pinned == NO_HEADING && !s.search_on {
+            s.doc = layout(s.src, content_w, !s.path.is_empty(), HEAD_SCREENS * s.height)
+            s.width = content_w
+            s.head_pending = s.doc.partial
+        } else {
+            s.relayout(content_w)
+        }
+    }
     s.top = std.num.min(s.top, s.max_top())
 
     let (cur, offset) = s.current()
@@ -284,7 +299,7 @@ pub fn draw(mut s: Viewer, mut v: tui.View<u8>) {
             }
             v.col(tui.Box { width: tui.Sizing.fixed(1), height: tui.Sizing.fill() }) { mut v =>
                 // The thumb sizes by the real content: the scroll height less the tail.
-                let real = s.doc.line_count() + (if s.doc.end_margin { 1 } else { 0 })
+                let real = s.doc.scroll_rows() + (if s.doc.end_margin { 1 } else { 0 })
                 let ticks = if real > s.height { track_ticks(s.matches, s.index, s.scroll_size(), s.height) } else { [] }
                 // The help panel covers the viewer's foot, so the track keeps the viewer's full height.
                 draw_scrollbar(mut v, real, s.height, s.top, s.max_top(), s.height, ticks, main_h)
@@ -298,6 +313,8 @@ pub fn draw(mut s: Viewer, mut v: tui.View<u8>) {
 
 /// Decodes one key and applies it. Returns `.Quit`, `.Redraw` or `.None`.
 pub fn on_key(mut s: Viewer, ev: terminal.Event) -> tui.Action {
+    // Input can arrive with the finish request still queued; it must act on the whole document.
+    let _ = s.finish_layout()
     if ev is .Mouse { kind, button, col, row, .. } { return s.on_mouse(kind, button, col.to_u64(), row.to_u64()) }
     let .Key { code, mods, kind, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE { return .None }
@@ -641,6 +658,14 @@ priv fn Viewer.refresh_toc(mut s: Viewer, term_w: u64) {
 }
 
 /// Lays out at width `w`, keeping the current heading at the same screen row.
+/// Replaces a head layout with the full one.
+pub fn Viewer.finish_layout(mut s: Viewer) -> tui.Action {
+    s.head_pending = false
+    if !s.doc.partial { return .None }
+    s.relayout(s.width)
+    .Redraw
+}
+
 priv fn Viewer.relayout(mut s: Viewer, w: u64) {
     let (cur, _) = s.current()
     let old_row = if cur != NO_HEADING { s.doc.heading_rows[cur] } else { 0 }

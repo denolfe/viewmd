@@ -34,6 +34,15 @@ pub struct Doc {
     end_margin: bool = false,
     /// A frontmatter table leads the document. viewmd tracks it as the first heading.
     front: bool = false,
+    /// Only the first rows are laid out (`layout` with `rows`); a full layout must follow.
+    partial: bool = false,
+    /// While `partial`: the estimated row count of the full layout.
+    est_rows: u64 = 0,
+}
+
+/// Rows the scroll math uses: the real count, or the estimate while only the head is laid out.
+pub fn Doc.scroll_rows(d: Doc) -> u64 {
+    if d.partial { std.num.max(d.est_rows, d.line_count()) } else { d.line_count() }
 }
 
 /// One block's text as search sees it, before wrapping, and where each row shows it.

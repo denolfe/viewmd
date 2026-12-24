@@ -75,7 +75,7 @@ pub fn resolve_max_lines(flag: u64, fzf_lines: str, config: u64 = 0) -> u64 {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         let a = parse_args(std.os.args())
         if !a.error.is_empty() {
             std.sys.Stdio.eprintln("bviewmd: ${a.error}")
@@ -181,7 +181,7 @@ priv fn render_width() -> u64 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } 
 
 /// Runs the TUI until quit. `e` leaves the TUI, runs the editor, reloads the file, and
 /// starts a fresh runtime, since a `Runtime` serves one `tui.run`.
-priv fn run_viewer(move src: str, path: str, label: str, content_max: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+priv fn run_viewer(move src: str, path: str, label: str, content_max: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
     // The tick lets a status message expire with no input.
     let config = tui.RunConfig { title: "bviewmd", mouse: true, tick_ms: 250 }
     let wake = terminal.WakeChannel.open()
@@ -197,10 +197,11 @@ priv fn run_viewer(move src: str, path: str, label: str, content_max: u64) -> u8
             .Err(_) => (80u16, 24u16),
         }
         let rt = tui.Runtime.new<u8>(cols, rows, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let waker = wake.waker()
         let status = tui.run(
             mut rt, mut state, config, wake, inbox,
-            { mut s, mut v => draw(mut s, mut v) },
-            { _, move _ => tui.Action.None },
+            { mut s, mut v => draw_then_finish(mut s, mut v, inbox, waker) },
+            { mut s, move _ => s.finish_layout() },
             { mut s, ev, _ => flush_edit(mut s, flush_open(mut s, flush_copy(mut s, on_key(mut s, ev)))) },
         )
         if status != 0 { return 1 }
@@ -216,6 +217,16 @@ priv fn run_viewer(move src: str, path: str, label: str, content_max: u64) -> u8
         state.reload(move fresh)
     }
     0
+}
+
+/// Draws, and after a head layout queues the message that finishes it. The run loop paints this
+/// frame before it reads the message, so the first rows show before the full layout runs.
+priv fn draw_then_finish(mut s: Viewer, mut v: tui.View<u8>, inbox: std.sync.Channel<u8>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    draw(mut s, mut v)
+    if !s.head_pending { return }
+    s.head_pending = false
+    let _ = inbox.try_send(1u8)
+    let _ = waker.wake()
 }
 
 /// Copies the text a mouse release left, then reports it as viewmd does.

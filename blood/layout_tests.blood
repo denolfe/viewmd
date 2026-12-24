@@ -114,3 +114,42 @@ test "a wrapped H1 pads its text once, not each row" {
     let r = rows(layout("# Alpha beta gamma delta epsilon", 22))
     assert r == ["", "   Alpha beta gamma ", "  delta epsilon "]
 }
+
+/// Whether a head layout of `rows` rows shows what the full layout shows first. With no head
+/// (the parser held the blocks back to the end), it must be the full layout.
+priv fn head_matches(src: str, rows: u64) -> bool {
+    let head = layout(src, 60, true, rows)
+    let full = layout(src, 60)
+    if !head.partial { return head.to_ansi() == full.to_ansi() && head.heading_rows == full.heading_rows }
+    let n = head.line_count()
+    if n < rows || head.est_rows < n { return false }
+    if head.to_ansi(n) != full.to_ansi(n) { return false }
+    for i in 0..head.heading_rows.len() { if head.heading_rows[i] != full.heading_rows[i] { return false } }
+    true
+}
+
+test "a head layout matches the first rows of the full layout" {
+    let para = "Some words that wrap past the edge of a sixty column row, twice over at least.\n\n"
+    // A blank line late in a long list makes the whole list loose.
+    assert head_matches("# T\n\n${"- item\n".repeat(900)}\n- last\n\nend\n", 40)
+    // A reference defined at the end resolves a link at the top.
+    assert head_matches("# T\n\nSee [ref] here.\n\n${para.repeat(200)}[ref]: https://example.com\n", 20)
+    assert head_matches("${para.repeat(120)}Setext\n===\n\n${para.repeat(120)}", 40)
+    assert head_matches("```go\n${"x := 1\n".repeat(2000)}```\n\n${para.repeat(10)}", 40)
+    assert head_matches("| a | b |\n| - | - |\n${"| one | two |\n".repeat(1500)}\nafter\n", 40)
+    assert head_matches("${"> quoted line\n".repeat(1500)}\n${para.repeat(10)}", 40)
+    assert head_matches("---\ntitle: x\n---\n\n## H\n\n${para.repeat(200)}", 40)
+}
+
+test "a short document lays out in full even when asked for a head" {
+    let d = layout("# A\n\nshort", 60, true, 40)
+    assert !d.partial
+    assert d.to_ansi() == layout("# A\n\nshort", 60).to_ansi()
+}
+
+test "prose, code and tables give a head layout" {
+    let para = "Some words that wrap past the edge of a sixty column row, twice over at least.\n\n"
+    let d = layout("# T\n\n${para.repeat(100)}```go\nx := 1\n```\n\n| a |\n| - |\n| b |\n\n${para.repeat(100)}", 60, true, 40)
+    assert d.partial
+    assert d.line_count() >= 40
+}

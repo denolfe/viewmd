@@ -15,7 +15,10 @@ priv const TASK_OPEN: str = "[ ] "
 priv const NBSP: str = "\u{a0}"
 
 /// Lays out GFM `src` into styled rows for a content column `width` wide.
-pub fn layout(src: str, width: u64, has_dir: bool = true) -> Doc {
+/// Lays out `src` at `width`. With `rows` > 0 it may stop early and return only the head: the
+/// rows of the blocks the parser closed once at least `rows` rows exist (`Doc.partial`). The
+/// parser holds back any block a later line could change, so the head matches a full layout.
+pub fn layout(src: str, width: u64, has_dir: bool = true, rows: u64 = 0) -> Doc {
     let b = Builder { width: std.num.max(width, 20), has_dir }
     let fm = split_frontmatter(src)
     let body = if fm.body > 0 { src[fm.body..src.len()].clone() } else { src.clone() }
@@ -23,8 +26,37 @@ pub fn layout(src: str, width: u64, has_dir: bool = true) -> Doc {
     lay_frontmatter(mut b, front)
     // viewmd renders a leading blank line as one blank row.
     if body.starts_with("\n") || body.starts_with("\r\n") { b.blank_row() }
-    md.parse_events(body, .Gfm) { batch, mut sc => lay_batch(mut b, batch, mut sc) }
-    Doc { runs: move b.runs, line_starts: move b.line_starts, heading_rows: move b.heading_rows, blocks: move b.blocks, hrefs: move b.hrefs, end_margin: b.end_margin, front: !front.is_empty() }
+    let stream = md.EventStream.new(.Gfm)
+    let fed: u64 = 0
+    if rows == 0 {
+        stream.feed(body) { batch, mut sc => lay_batch(mut b, batch, mut sc) }
+        fed = body.len()
+    }
+    let chunk: u64 = HEAD_CHUNK
+    while fed < body.len() && b.line_starts.len() <= rows {
+        let end = line_end_after(body, fed + chunk)
+        stream.feed(body[fed..end].clone()) { batch, mut sc => lay_batch(mut b, batch, mut sc) }
+        fed = end
+        chunk *= 2
+    }
+    let partial = fed < body.len()
+    if !partial { stream.finish { batch, mut sc => lay_batch(mut b, batch, mut sc) } }
+    // The head guesses the full height from the share of the source it read.
+    let est_rows = if partial { (b.line_starts.len() - 1) * body.len() / fed } else { 0 }
+    Doc { runs: move b.runs, line_starts: move b.line_starts, heading_rows: move b.heading_rows, blocks: move b.blocks, hrefs: move b.hrefs, end_margin: b.end_margin, front: !front.is_empty(), partial, est_rows }
+}
+
+/// Source bytes the head layout reads first; each further read doubles.
+priv const HEAD_CHUNK: u64 = 4096
+
+/// The end of the line that holds byte `at` (past its `\n`), or the end of `s`.
+priv fn line_end_after(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        if s.byte(i) == '\n' { return i + 1 }
+        i += 1
+    }
+    s.len()
 }
 
 /// Frontmatter as a two-column key/value table, as wide as the content column.
