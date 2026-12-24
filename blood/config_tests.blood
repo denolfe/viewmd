@@ -1,0 +1,25 @@
+namespace bviewmd
+
+test "config path: VIEWMD_CONFIG, then XDG_CONFIG_HOME, then ~/.config" {
+    assert config_path("/c.toml", "/xdg", "/h") == "/c.toml"
+    assert config_path("", "/xdg", "/h") == "/xdg/viewmd/config.toml"
+    assert config_path("", "", "/h") == "/h/.config/viewmd/config.toml"
+}
+
+test "config keeps positive integers and warns about the rest" {
+    let (c, w) = parse_config("width = 80\nmax-lines = 20\n", "p")
+    assert c.width == 80 && c.max_lines == 20 && w.is_empty()
+    let (c2, w2) = parse_config("width = 0\ncolor = 'red'\nmax-lines = 1.5\n", "p")
+    assert c2.width == 0 && c2.max_lines == 0
+    assert w2 == [
+        "bviewmd: config 'width' must be a positive integer (ignored)",
+        "bviewmd: unknown config key 'color' (ignored)",
+        "bviewmd: config 'max-lines' must be a positive integer (ignored)",
+    ]
+}
+
+test "invalid TOML is one warning and an empty config" {
+    let (c, w) = parse_config("width = \n", "/p.toml")
+    assert c.width == 0 && w.len() == 1
+    assert w[0].starts_with("bviewmd: invalid TOML in /p.toml: ")
+}

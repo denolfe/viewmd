@@ -43,6 +43,10 @@ pub struct Viewer {
     toc_w: u64 = 0,
     toc_term_w: u64 = 0,
     toc_lines: Vec<TocLine> = [],
+    /// Inputs `toc_lines` was wrapped for; `toc_fit_w == 0` marks it stale. `toc_lines_w` is
+    /// one less than `toc_fit_w` when the rows overflow and a scrollbar takes a column.
+    toc_fit_w: u64 = 0,
+    toc_fit_rows: u64 = 0,
     toc_lines_w: u64 = 0,
     /// Set by `e`: the run loop leaves the TUI, opens the editor, then reloads.
     edit: bool = false,
@@ -182,7 +186,10 @@ pub fn Viewer.apply(mut s: Viewer, act: Act) -> tui.Action {
             .Redraw
         },
         .OpenEditor => {
-            if s.path.is_empty() { return .None }
+            if s.path.is_empty() {
+                s.notice = "Cannot edit: reading from stdin"
+                return .Redraw
+            }
             s.edit = true
             .Quit
         },
@@ -220,6 +227,7 @@ priv fn Viewer.refresh_toc(mut s: Viewer, term_w: u64) {
     s.vis = visible_entries(s.toc, s.expanded)
     s.toc_w = toc_width(s.toc, s.vis, term_w)
     s.toc_term_w = term_w
+    s.toc_fit_w = 0
     s.toc_lines_w = 0
 }
 
@@ -293,14 +301,15 @@ priv fn draw_content(s: Viewer, mut v: tui.View<u8>, sticky: Vec<u64>, rows: u64
 }
 
 /// OpenTUI's slider in half cells, as viewmd patches it: the thumb is sized by the `real` content
-/// rows (the tail excluded) while the position spans the whole scroll `range`. Hidden when
-/// nothing scrolls.
+/// rows (the tail excluded) while the position spans the whole scroll `range`. The slider caps
+/// its viewport at `range`. Hidden when nothing scrolls.
 priv fn draw_scrollbar(mut v: tui.View<u8>, real: u64, viewport: u64, top: u64, range: u64, rows: u64) {
     if range == 0 || rows == 0 { return }
     let track = 2 * rows
     let size = range + viewport
-    let fit = if real > viewport { track * viewport * size / (range * real + viewport * size) } else { track * viewport / size }
-    let len = std.num.min(track, std.num.max(1, fit))
+    let vps = if real > viewport { (2 * viewport * size + real) / (2 * real) } else { viewport }
+    let capped = std.num.max(1, std.num.min(vps, range))
+    let len = std.num.min(track, std.num.max(1, track * capped / (range + capped)))
     let start = (2 * std.num.min(top, range) * (track - len) + range) / (2 * range)
     let end = start + len
     let style = tui.Style { foreground: tui.Color.hex(RGB_SCROLL_THUMB), background: tui.Color.hex(RGB_SCROLL_TRACK) }
@@ -334,11 +343,15 @@ priv fn draw_sticky_row(s: Viewer, mut v: tui.View<u8>, id: u64, w: u64) {
 priv fn draw_sidebar(mut s: Viewer, mut v: tui.View<u8>, cur: u64, main_h: u64) {
     let rows = if main_h > 1 { main_h - 1 } else { 0 }
     let text_w = if s.toc_w > 2 { s.toc_w - 2 } else { 1 }
-    s.wrap_toc(text_w)
-    let overflow = s.toc_lines.len() > rows
-    if overflow { s.wrap_toc(text_w - 1) }
+    if s.toc_fit_w != text_w || s.toc_fit_rows != rows {
+        s.wrap_toc(text_w)
+        if s.toc_lines.len() > rows && text_w > 1 { s.wrap_toc(text_w - 1) }
+        s.toc_fit_w = text_w
+        s.toc_fit_rows = rows
+    }
+    let overflow = s.toc_lines_w < text_w
     let inner_w = if overflow { s.toc_w - 1 } else { s.toc_w }
-    let w = if overflow { text_w - 1 } else { text_w }
+    let w = s.toc_lines_w
     s.scroll_toc(cur, rows)
     v.col(tui.Box { width: tui.Sizing.fixed(inner_w.to_u16()), height: tui.Sizing.fill(), padding: tui.Insets { top: 1u8, left: 1u8, right: 1u8 } }) { mut v =>
         draw_toc(s, mut v, cur, rows, w)

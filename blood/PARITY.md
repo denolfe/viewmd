@@ -15,7 +15,7 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
 - Keys: `j/k`, arrows, `Space/b`, `PgDn/PgUp`, `d/u`, `g/G`, `n/N` (headings), `Tab`, `Esc`, `t`,
   `Space`, `Enter`, `?`, `e`, `q`, Ctrl-C.
 - CLI: `-h`, `-v`, `--max-lines N` (and `=N`), `FZF_PREVIEW_LINES`, flag before env, viewmd's
-  error texts and exit codes (2, 3, 4; the env half of 6).
+  error texts and exit codes (2, 3, 4).
 - viewmd's 24-bit theme and block styles: H1 pill, `## ` headings, `-` and `[✓]` markers, `▌`
   quotes, border colors, VS Code Dark+ code colors, inline code and `<kbd>` pills, image labels,
   navigable links in green, soft breaks kept (7, 8, 14, 15).
@@ -25,12 +25,24 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
 - Untagged code detection, same rules and order as `detect-lang.ts` (10).
 - Wrapped TOC rows (19), viewer and TOC scrollbars with OpenTUI's half-cell thumb (25, 26),
   TOC visible rows and width cached (36), `parent/file` status label.
+- Pipe input with keys from `/dev/tty` (1); `e` on piped input shows viewmd's notice.
+- Config file at viewmd's three paths via `pkg/toml`, with its warnings; full precedence for
+  `max-lines` (flag, env, config) and the config `width` (5, 6).
+- HTML blocks as `html.ts` handles them (12): muted text with links and image labels, block tags
+  as line breaks, `<script>`/`<style>`/comments removed, heading and list HTML re-read as
+  markdown (TOC included), image-only blocks as image rows. Inline `<br>` is dropped, as in viewmd.
+- `<details>` open with a `▾ summary` row and an inset body (13).
+- Frontmatter key/value table with viewmd's line parser, not a YAML parser (16).
 
 ## Deliberate differences
 
 - viewmd bugs not copied: extra blank `▌` rows between quote children, quotes dropped from JSON
-  strings in highlighted code, a `.` lost when it wraps alone, and the last line missing after `G`
-  on a short file.
+  strings in highlighted code, a `.` lost when it wraps alone, and headings lifted from HTML
+  listed at the end of the TOC (bviewmd keeps document order).
+- bviewmd lays out in one pass, so it cannot look ahead for a `</details>`. A `<details>` that
+  never closes insets the rest of the document (viewmd renders it as plain HTML), and one that
+  closes inside its own block renders as plain HTML (viewmd searches later blocks for a closer).
+- Frontmatter is not an `n`/`N` stop.
 - The TOC keeps the cursor (focused) or the current heading in view; viewmd's never scrolls by
   itself. viewmd's TOC thumb is one half cell at any length; bviewmd sizes it.
 - Table column alignment (`:--:`, `--:`) is honored; viewmd left-aligns every cell.
@@ -40,22 +52,11 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
 
 ## Outstanding
 
-### Input, CLI and config
-
-| #   | Item        | viewmd behavior                                                                                                                                                 | Size | Blood support                                                                                                                                                                                                                                                                         |
-| --- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | Pipe input  | `cat f.md \| viewmd` reads stdin; keys come from `/dev/tty`. Label `<stdin>`.                                                                                   | S    | Verified by spike. `tui.run` reads keys from fd 0 only, so: read stdin to EOF, `std.os.FdAtSys.open("/dev/tty")`, `dup2` it onto fd 0 (own extern service; manifest needs `ffi: Ffi { symbols: ["dup2", "close"] }`). Keys, help and quit work; the terminal mode is restored on exit |
-| 5   | Config file | TOML at `$VIEWMD_CONFIG`, `$XDG_CONFIG_HOME/viewmd/config.toml`, `~/.config/viewmd/config.toml`; keys `width` (min 20) and `max-lines`; bad keys warn on stderr | S    | `pkg/toml` (TOML 1.1 parser)                                                                                                                                                                                                                                                          |
-| 6   | Precedence  | CLI flag > env var > config > default (flag > env done; config half waits on 5)                                                                                 | S    | Yes                                                                                                                                                                                                                                                                                   |
-
 ### Rendering
 
 | #   | Item                | viewmd behavior                                                                                                              | Size | Blood support                                                                                                                  |
 | --- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------ |
 | 11  | Missing lexers      | go, yaml, toml, html, css, zig, markdown show plain (`test/lang-parsers.md`)                                                 | M-L  | `pkg/syntax` has none; write line lexers, or `pkg/tree_sitter` (needs `.bstb` tables Blood has no tool to build)               |
-| 12  | HTML blocks         | `html.ts` converts HTML to markdown; `<br>`, `<kbd>`, `<img>`, inline tags; strips the rest                                  | M    | Hand-rolled                                                                                                                    |
-| 13  | `<details>`         | Rendered open, `▾ summary` row, body as markdown                                                                             | M    | Hand-rolled                                                                                                                    |
-| 16  | Frontmatter         | YAML frontmatter shown as a key/value table                                                                                  | S-M  | `pkg/yaml` (YAML 1.2.2 parser)                                                                                                 |
 | 17a | Mermaid flowcharts  | `graph` / `flowchart` fences drawn as ASCII, colored by node, fit to width                                                   | L    | `pkg/mermaid` parses and lays out flowcharts (Sugiyama) into a `Scene`, but exports SVG only; needs a Scene-to-cell rasterizer |
 | 17b | Other mermaid types | `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, `gantt`, `pie`, `xychart-beta` (all in `test/mermaid.md`) | XL   | None; `pkg/mermaid` covers flowcharts only                                                                                     |
 | 18  | Graphviz            | `dot` / `digraph` fences converted to mermaid (`dot-to-mermaid.ts`)                                                          | M    | Depends on 17a                                                                                                                 |
@@ -107,7 +108,7 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
 ## Order
 
 1. Quick wins: done.
-2. Daily use: 1, 5, 12, 13, 16.
+2. Daily use: done.
 3. Search: 20-24.
 4. Mouse: 28-30, then 27.
 5. Links: 31-34, then 35.

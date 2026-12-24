@@ -8,14 +8,57 @@ priv const TABLE_MIN_COL: u64 = 3
 /// Container prefix a blockquote adds: its inset, the pipe, and one space.
 priv const QUOTE_PREFIX: str = "  ▌ "
 priv const LIST_INSET: str = "  "
+/// `<details>` body inset: the box padding plus the body indent.
+priv const DETAILS_INSET: str = "    "
 priv const TASK_DONE: str = "[✓] "
 priv const TASK_OPEN: str = "[ ] "
 
 /// Lays out GFM `src` into styled rows for a content column `width` wide.
 pub fn layout(src: str, width: u64) -> Doc {
     let b = Builder { width: std.num.max(width, 20) }
-    md.parse_events(src, .Gfm) { batch, mut sc => lay_batch(mut b, batch, mut sc) }
+    let fm = split_frontmatter(src)
+    let body = if fm.body > 0 { src[fm.body..src.len()].clone() } else { src.clone() }
+    if fm.body > 0 { lay_frontmatter(mut b, parse_frontmatter(fm.inner)) }
+    // viewmd renders a leading blank line as one blank row.
+    if body.starts_with("\n") || body.starts_with("\r\n") { b.blank_row() }
+    md.parse_events(body, .Gfm) { batch, mut sc => lay_batch(mut b, batch, mut sc) }
     Doc { runs: move b.runs, line_starts: move b.line_starts, heading_rows: move b.heading_rows }
+}
+
+/// Frontmatter as a two-column key/value table, as wide as the content column.
+priv fn lay_frontmatter(mut b: Builder, rows: Vec<FrontRow>) {
+    if rows.is_empty() { return }
+    let key_w: u64 = 0
+    for r in rows { key_w = std.num.max(key_w, cols(r.key)) }
+    let room = if b.width > 2 * PAD + 7 + key_w { b.width - 2 * PAD - 7 - key_w } else { 0 }
+    let val_w = std.num.max(TABLE_MIN_COL, room)
+    let border = Pen { fg: RGB_BORDER }
+    b.start_row(PAD)
+    b.push(fm_rule("┌", "┬", "┐", key_w, val_w), border)
+    b.end_row()
+    for r in rows {
+        let lines: Vec<str> = []
+        for l in r.lines { for w in wrap_plain(l, val_w) { lines.push(w.clone()) } }
+        if lines.is_empty() { lines.push("") }
+        for k in 0..lines.len() {
+            b.start_row(PAD)
+            b.push("│", border)
+            let key = if k == 0 { r.key.clone() } else { "" }
+            b.push(" ", Pen {})
+            let pad = " ".repeat(key_w - cols(key))
+            b.push(move key, Pen { fg: RGB_MUTED })
+            b.push(pad, Pen {})
+            b.push(" ", Pen {})
+            b.push("│", border)
+            b.push(" ${lines[k]}${" ".repeat(val_w - std.num.min(val_w, cols(lines[k])))} ", Pen {})
+            b.push("│", border)
+            b.end_row()
+        }
+    }
+    b.start_row(PAD)
+    b.push(fm_rule("└", "┴", "┘", key_w, val_w), border)
+    b.end_row()
+    b.blank_row()
 }
 
 /// Container state saved on `Quote`, list and `Item` starts, restored on their end events.
@@ -46,6 +89,10 @@ priv struct Builder {
     /// Direct paragraphs of a blockquote have no inset and are muted italic.
     quote_para: bool = false,
     frames: Vec<Frame> = [],
+    /// Depth count of each open `<details>`; see `classify_raw`.
+    details: Vec<i64> = [],
+    /// The last block was a paragraph of one image: viewmd adds its bottom margin to the gap.
+    image_gap: bool = false,
     syntax_spans: Vec<syntax.Span> = [],
     heading_rows: Vec<u64> = [],
 }
@@ -61,6 +108,10 @@ priv fn lay_batch(mut b: Builder, batch: md.Batch, mut sc: md.Inlines) {
 }
 
 priv fn lay_event(mut b: Builder, ev: md.Block, batch: md.Batch, mut sc: md.Inlines) {
+    if ev is .Raw { text } {
+        b.bare_next = false
+        return lay_raw(mut b, bytes_str(text.slice(batch.text)), mut sc)
+    }
     if (ev is .EndQuote { .. } | .EndItem | .EndList { .. }) {
         if b.has_lead && !(ev is .EndQuote { .. }) {
             b.start_row(0)
@@ -70,14 +121,16 @@ priv fn lay_event(mut b: Builder, ev: md.Block, batch: md.Batch, mut sc: md.Inli
         // A list owns two frames: the list inset and its last item.
         if ev is .EndList { .. } { b.pop_frame() }
         b.first = false
+        b.image_gap = false
         return
     }
     if ev is .Item { position: .Next, .. } {
-        if !b.tight { b.blank_row() }
-    } else if !b.first && !b.tight {
-        b.blank_row()
+        // viewmd stacks items with no blank row between them, loose lists included.
+        b.first = false
+        b.image_gap = false
+    } else {
+        b.gap()
     }
-    b.first = false
     let bare = b.bare_next || b.quote_para
     b.bare_next = false
     match ev {
@@ -116,7 +169,9 @@ priv fn lay_event(mut b: Builder, ev: md.Block, batch: md.Batch, mut sc: md.Inli
             let base = if b.quote_para { Pen { fg: RGB_MUTED, italic: true } } else { Pen {} }
             let segs = inline_runs(mut sc, text.slice(batch.text), base, false)
             let pad = if bare { 0 } else { PAD }
+            let lone = is_lone_image(segs)
             b.wrap(segs, pad, pad)
+            b.image_gap = lone
         },
         .Rule => {
             b.start_row(0)
@@ -124,17 +179,76 @@ priv fn lay_event(mut b: Builder, ev: md.Block, batch: md.Batch, mut sc: md.Inli
             b.end_row()
         },
         .Code { info, text } => lay_code(mut b, bytes_str(info.slice(batch.text)), bytes_str(text.slice(batch.text))),
-        .Raw { text } => {
-            for line in bytes_str(text.slice(batch.text)).lines() {
-                let (kept, _) = fit(line.clone(), b.avail(PAD, PAD))
-                b.start_row(PAD)
-                b.push(kept, Pen { fg: RGB_MUTED })
-                b.end_row()
-            }
-        },
         .Table { text, layout } => lay_table(mut b, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, mut sc),
         _ => (),
     }
+}
+
+/// An HTML block, as viewmd renders it: `<details>` open with a `▾ summary` row and its
+/// body inset, heading and list HTML re-read as markdown, and other HTML as muted text.
+priv fn lay_raw(mut b: Builder, html: str, mut sc: md.Inlines) {
+    let (kind, closed) = classify_raw(mut b.details, html)
+    match kind {
+        .Closed => {
+            for _ in 0..closed { b.pop_frame() }
+            b.first = false
+        },
+        .Open => {
+            b.gap()
+            let summary = std.bytes.Bytes.new()
+            summary.push_str(details_summary(html))
+            let segs: Vec<Run> = [Run { text: "▾ ", pen: Pen { fg: RGB_MUTED } }]
+            for r in inline_runs(mut sc, summary.view_of(), Pen { fg: RGB_MUTED }, false) { segs.push(r.clone()) }
+            b.wrap(segs, PAD, PAD)
+            b.push_frame()
+            b.cont.push(DETAILS_INSET)
+            b.right += PAD
+            b.first = true
+        },
+        .Lift => md.parse_events(html_to_markdown(html), .Gfm) { batch, mut sc2 => lay_batch(mut b, batch, mut sc2) },
+        .Image => {
+            let low_alt = get_attr(html, "alt", true)
+            let img = HSeg { kind: .Image, alt: low_alt, src: get_attr(html, "src", true) }
+            b.gap()
+            b.wrap(hseg_runs([img], Pen { fg: RGB_MUTED }, false), PAD, PAD)
+        },
+        .Html => {
+            let segs = html_segments(html)
+            if segs.is_empty() { return }
+            b.gap()
+            b.wrap(hseg_runs(segs, Pen { fg: RGB_MUTED }, false), PAD, PAD)
+        },
+    }
+}
+
+/// Styled runs for HTML pieces. Images inside a link drop the ` → src` tail.
+priv fn hseg_runs(segs: Vec<HSeg>, base: Pen, in_link: bool) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for s in segs {
+        match s.kind {
+            .Text => {
+                let lines = s.text.split("\n")
+                for k in 0..lines.len() {
+                    if k > 0 { out.push(Run { text: "\n", pen: base }) }
+                    if !lines[k].is_empty() { out.push(Run { text: lines[k].clone(), pen: base }) }
+                }
+            },
+            .Image => {
+                let em = Pen { italic: true, ..base }
+                out.push(Run { text: "[Image: ", pen: em })
+                out.push(Run { text: if s.alt.is_empty() { s.src.clone() } else { s.alt.clone() }, pen: em })
+                if !in_link && !s.alt.is_empty() && !s.src.is_empty() {
+                    out.push(Run { text: " → ", pen: em })
+                    out.push(Run { text: s.src.clone(), pen: Pen { fg: RGB_LINK, underline: true, ..em } })
+                }
+                out.push(Run { text: "]", pen: em })
+            },
+            .Link => {
+                for r in hseg_runs(s.children, Pen { fg: RGB_LINK, underline: true, ..base }, true) { out.push(r.clone()) }
+            },
+        }
+    }
+    out
 }
 
 /// H1 is a filled pill with a blank row above it; deeper levels are `## text` in the heading color.
@@ -338,7 +452,7 @@ priv fn on_inline(mut st: Inl, ev: md.Inline) {
     }
 }
 
-/// Inline tags viewmd understands: `<kbd>` key caps and `<br>`. Other tags are dropped.
+/// `<kbd>` key caps; viewmd drops every other inline tag, `<br>` included.
 priv fn on_inline_html(mut st: Inl, tag: str, top: Pen) {
     let t = tag.lower()
     if t == "<kbd>" {
@@ -347,8 +461,6 @@ priv fn on_inline_html(mut st: Inl, tag: str, top: Pen) {
     } else if t == "</kbd>" {
         pen_pop(mut st.pens)
         st.segs.push(Run { text: PILL_RIGHT, pen: Pen { fg: RGB_KBD_BG, ..st.pens[st.pens.len() - 1] } })
-    } else if t == "<br>" || t == "<br/>" || t == "<br />" {
-        st.segs.push(Run { text: "\n", pen: top })
     }
 }
 
@@ -433,6 +545,16 @@ priv fn Builder.push_prefix(mut b: Builder, prefix: str) {
 
 priv fn Builder.end_row(mut b: Builder) {
     b.line_starts.push(b.runs.len())
+}
+
+/// The blank row between sibling blocks (none before a first child or in a tight list).
+priv fn Builder.gap(mut b: Builder) {
+    if !b.first && !b.tight {
+        b.blank_row()
+        if b.image_gap { b.blank_row() }
+    }
+    b.image_gap = false
+    b.first = false
 }
 
 priv fn Builder.blank_row(mut b: Builder) {
@@ -695,4 +817,19 @@ priv fn first_word(s: str) -> str {
 
 priv fn bytes_str(bs: [u8]) -> str {
     std.text.from_utf8_slice(bs) ?? ""
+}
+
+priv fn fm_rule(l: str, m: str, r: str, key_w: u64, val_w: u64) -> str {
+    "${l}${"─".repeat(key_w + 2)}${m}${"─".repeat(val_w + 2)}${r}"
+}
+
+/// Runs of a paragraph that holds one image and nothing else.
+priv fn is_lone_image(segs: Vec<Run>) -> bool {
+    let n = segs.len()
+    if n < 2 || segs[0].text != "[Image: " || segs[n - 1].text != "]" { return false }
+    for k in 0..n {
+        if !segs[k].pen.italic { return false }
+        if k > 0 && segs[k].text == "[Image: " { return false }
+    }
+    true
 }

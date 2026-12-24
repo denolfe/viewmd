@@ -1,0 +1,53 @@
+namespace bviewmd
+
+/// Validated config. A 0 means the key is absent.
+pub struct Config {
+    width: u64 = 0,
+    max_lines: u64 = 0,
+}
+
+/// `$VIEWMD_CONFIG`, else `$XDG_CONFIG_HOME/viewmd/config.toml`, else `~/.config/viewmd/config.toml`.
+pub fn config_path(explicit: str, xdg: str, home: str) -> str {
+    if !explicit.is_empty() { return explicit.clone() }
+    let base = if xdg.is_empty() { "${home}/.config" } else { xdg.clone() }
+    "${base}/viewmd/config.toml"
+}
+
+/// Reads the config file. A missing file is an empty config; other problems are warnings.
+pub fn load_config() -> (Config, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    let path = config_path(
+        std.sys.Env.var("VIEWMD_CONFIG") ?? "",
+        std.sys.Env.var("XDG_CONFIG_HOME") ?? "",
+        std.sys.Env.var("HOME") ?? "",
+    )
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return (Config {}, []),
+        std.sys.IoError { kind, .. } => return (Config {}, ["bviewmd: cannot read config ${path}: ${kind.message()}"]),
+        std.Malformed { .. } => return (Config {}, ["bviewmd: cannot read config ${path}: not UTF-8"]),
+    }
+    parse_config(text, path)
+}
+
+/// Keeps `width` and `max-lines` when they are positive integers; warns about anything else.
+pub fn parse_config(text: str, path: str) -> (Config, Vec<str>) {
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => return (Config {}, ["bviewmd: invalid TOML in ${path}: ${msg} at ${line}:${col}"]),
+    }
+    let c = Config {}
+    let warnings: Vec<str> = []
+    if doc is .Table { entries } {
+        for e in entries {
+            if e.key != "width" && e.key != "max-lines" {
+                warnings.push("bviewmd: unknown config key '${e.key}' (ignored)")
+                continue
+            }
+            let n: u64 = if e.value is .Int { v } && v > 0 { v.to_u64() } else { 0 }
+            if n == 0 {
+                warnings.push("bviewmd: config '${e.key}' must be a positive integer (ignored)")
+                continue
+            }
+            if e.key == "width" { c.width = n } else { c.max_lines = n }
+        }
+    }
+    (c, warnings)
+}

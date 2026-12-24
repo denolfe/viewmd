@@ -1,0 +1,19 @@
+namespace bviewmd
+
+@target(os: "linux", os: "macos")
+priv extern service TtySys {
+    fn dup2(oldfd: i32, newfd: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+}
+
+/// Points fd 0 at the controlling terminal so keys still arrive after stdin was a pipe.
+pub fn stdin_to_tty() -> bool needs { std.os.FdAtSys, TtySys } {
+    try {
+        let fd = std.os.FdAtSys.open("/dev/tty", std.os.O_RDWR | std.os.O_CLOEXEC, 0u32)?
+        let _ = TtySys.dup2(fd, 0)?
+        let _ = TtySys.close(fd)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
