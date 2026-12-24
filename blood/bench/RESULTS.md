@@ -15,43 +15,53 @@ Raw run: `blood/bench/run.sh` (medians of 5 runs for interactive rows; hyperfine
 - **Parity** bviewmd: PARITY.md steps 1-5. viewmd's theme, wrap rules and CLI flags; pipe input, config
   file, HTML blocks, `<details>` and frontmatter; search with highlights and scrollbar marks; mouse wheel,
   clicks, drag select to the clipboard and sidebar resize; links, back stack, trail row and editor line.
+- **Perf** bviewmd: PARITY.md step 6 (lexers for go, yaml, toml, html, css, zig), then a profile-driven
+  pass: heading ids and TOC parents linear in the heading count, and fewer copies and width scans in
+  layout and `to_ansi`.
 
-viewmd values are from the parity run, with its TOC open (the default) in every interactive row. Process
+viewmd values are from the perf run, with its TOC open (the default) in every interactive row. Process
 start was not rerun.
 
 ## Results
 
-| Metric                              | File   |          viewmd | bviewmd p2 | bviewmd p3 | bviewmd parity | parity ratio |
-| ----------------------------------- | ------ | --------------: | ---------: | ---------: | -------------: | -----------: |
-| Binary size                         | -      |        76.6 MiB |    1.6 MiB |    1.7 MiB |        2.4 MiB |          32x |
-| Process start (`--version` / usage) | -      |         18.4 ms |     1.8 ms |     1.8 ms |              - |            - |
-| `--render` time                     | README |          161 ms |     2.2 ms |     2.1 ms |         2.1 ms |          77x |
-| `--render` time                     | large  | 1,167 ms (σ 97) |     6.4 ms |     6.4 ms |        11.0 ms |        ~106x |
-| `--render` peak RSS                 | README |         148 MiB |    2.6 MiB |    2.7 MiB |        3.4 MiB |          43x |
-| `--render` peak RSS                 | large  |         765 MiB |    6.3 MiB |    6.3 MiB |       12.3 MiB |          62x |
-| Interactive first paint             | README |           65 ms |      29 ms |      25 ms |          22 ms |         3.0x |
-| Interactive first paint             | large  |          100 ms |      27 ms |      27 ms |          32 ms |         3.1x |
-| 500 `j` keys (burst minus quit)     | README |          ~19 ms |      ~1 ms |      ~3 ms |          ~8 ms |        ~2.4x |
-| 500 `j` keys (burst minus quit)     | large  |          ~89 ms |      ~9 ms |     ~24 ms |         ~24 ms |        ~3.7x |
-| 500 `n` keys (burst minus quit)     | README |          ~66 ms |          - |      ~6 ms |         ~11 ms |          ~6x |
-| 500 `n` keys (burst minus quit)     | large  |         ~304 ms |          - |     ~13 ms |         ~12 ms |         ~25x |
-| Interactive peak RSS (`j` run)      | README |         147 MiB |    3.2 MiB |    3.3 MiB |        4.0 MiB |          37x |
-| Interactive peak RSS (`j` run)      | large  |         255 MiB |    6.3 MiB |    6.5 MiB |       14.4 MiB |          18x |
-| Interactive peak RSS (`n` run)      | README |         202 MiB |          - |    3.3 MiB |        4.0 MiB |          50x |
+| Metric                                | File       |          viewmd | bviewmd p2 | bviewmd p3 | bviewmd parity | bviewmd perf | perf ratio |
+| ------------------------------------- | ---------- | --------------: | ---------: | ---------: | -------------: | -----------: | ---------: |
+| Binary size                           | -          |        76.6 MiB |    1.6 MiB |    1.7 MiB |        2.4 MiB |      2.4 MiB |        31x |
+| Process start (`--version` / usage)   | -          |         18.4 ms |     1.8 ms |     1.8 ms |              - |            - |          - |
+| `--render` time                       | README     |          159 ms |     2.2 ms |     2.1 ms |         2.1 ms |       2.1 ms |        76x |
+| `--render` time                       | large      | 1,098 ms (σ 16) |     6.4 ms |     6.4 ms |        11.0 ms |       9.9 ms |      ~111x |
+| `--render` peak RSS                   | README     |         141 MiB |    2.6 MiB |    2.7 MiB |        3.4 MiB |      3.4 MiB |        41x |
+| `--render` peak RSS                   | large      |         759 MiB |    6.3 MiB |    6.3 MiB |       12.3 MiB |     12.4 MiB |        61x |
+| Interactive first paint               | README     |           64 ms |      29 ms |      25 ms |          22 ms |        22 ms |       2.9x |
+| Interactive first paint               | large      |          100 ms |      27 ms |      27 ms |          32 ms |        31 ms |       3.2x |
+| 500 `j` keys (burst minus quit)       | README     |          ~28 ms |      ~1 ms |      ~3 ms |          ~8 ms |        ~6 ms |      ~4.7x |
+| 500 `j` keys (burst minus quit)       | large      |          ~91 ms |      ~9 ms |     ~24 ms |         ~24 ms |       ~27 ms |      ~3.4x |
+| 500 `n` keys (burst minus quit)       | README     |          ~63 ms |          - |      ~6 ms |         ~11 ms |       ~11 ms |      ~5.7x |
+| 500 `n` keys (burst minus quit)       | large      |         ~318 ms |          - |     ~13 ms |         ~12 ms |       ~24 ms |       ~13x |
+| Interactive peak RSS (`j` run)        | README     |         151 MiB |    3.2 MiB |    3.3 MiB |        4.0 MiB |      4.1 MiB |        37x |
+| Interactive peak RSS (`j` run)        | large      |         262 MiB |    6.3 MiB |    6.5 MiB |       14.4 MiB |     14.5 MiB |        18x |
+| Interactive peak RSS (`n` run)        | README     |         218 MiB |          - |    3.3 MiB |        4.0 MiB |      4.1 MiB |        53x |
+| First paint, 612k lines, 54k headings | 60 x large |               - |          - |          - |         35.2 s |       0.73 s |          - |
 
 ## Caveats
 
 1. bviewmd still does less work. It has no mermaid and no per-block box layout engine. Its highlighter is a
-   line lexer (`pkg/syntax`, 10 languages), not a tree-sitter parse. The ratios show the gap between the
+   line lexer (`pkg/syntax`, plus `lex.blood` for go, yaml, toml, html, css and zig), not a tree-sitter
+   parse. The ratios show the gap between the
    two programs, not between the two languages.
 2. viewmd `--render` stops at 2,000 rows (`RENDER_MAX_HEIGHT`). bviewmd prints all 11,699 rows of `large.md`.
 3. bviewmd draws only the rows in the viewport. viewmd mounts the whole document progressively.
 4. Interactive first paint for bviewmd is 22 to 32 ms, so it is mostly the terminal capability probe.
 5. The burst test sends all keys at once. Both apps coalesce frames, so it measures input throughput, not per-key latency.
+   Single bviewmd bursts vary by about ±50% between runs (for example 14 to 32 ms for `j` on `large`), so
+   small changes between columns are noise.
 6. The bench uses an empty `VIEWMD_CONFIG` so user settings (for example `max-lines`) do not cap viewmd.
 7. viewmd's `large` render time is noisy: 2.6 s in phase 1, 5.2 s in phase 2, 2.7 s in phase 3 (σ near
-   50%), 1.2 s in the parity run (σ 8%).
-8. bviewmd's sticky rows replace the top viewport rows, as viewmd's overlay covers them. Fold math, the
+   50%), 1.2 s in the parity run (σ 8%), 1.1 s in the perf run (σ 1.5%).
+8. The bench fixtures have only `ts` code blocks and 900 headings, so they do not exercise `lex.blood` or
+   the heading-count costs. The 54k-heading row uses `large.md` repeated 60 times, timed in tmux from
+   launch to the first status line; its "parity" value is the build just before the perf pass.
+9. bviewmd's sticky rows replace the top viewport rows, as viewmd's overlay covers them. Fold math, the
    pin offset and the scroll tail follow viewmd's `fold.ts` and `Viewer.tsx`.
 
 ## What phase 2 shows
@@ -75,7 +85,24 @@ each step's commit puts most of it in two places: viewmd's wrap rules and block 
 README `j` and `n` bursts roughly doubled (3 to 8 ms, 6 to 11 ms per 500 keys) and stay under 25 µs a key.
 bviewmd is still faster on every row; the closest is `j` on README at ~2.4x.
 
+## What the perf pass shows
+
+Profiling found two loops that grew with the square of the heading count: heading ids searched every
+earlier id, and each TOC entry searched back for its parent. Neither shows on `large.md` (900 headings),
+but a 54k-heading document took 35.2 s to first paint; it now takes 0.73 s. Repeated headings had a
+second case, since the `k`th copy retried every suffix from `-2`; ids now resume from the last suffix.
+
+On the render path, appending runs without copies, hand-off of the output buffer, a per-row width cache,
+placing rows without joining them, and an ASCII fast path in code wrapping cut the `large` render from
+11.0 to 9.9 ms (-11%) and allocations by 9%. Output is byte-identical on 156 fixture renders. Per-key cost
+did not change; it is the next target.
+
 ## Future improvements
+
+- **Per-key draw cost.** On `large`, 55% of each frame is `pkg/tui` laying out about 156 text nodes (one
+  per row in the content, the TOC and two scrollbars), and 23% is `draw_sidebar` rebuilding TOC rows.
+  Planned: one multi-line node per column, fixed node widths so tui skips measuring, TOC rows built once
+  per wrap, and drawing from slices instead of copies.
 
 - **Cache per-document and per-collapse TOC work.** bviewmd draws in immediate mode, so every key recomputes
   `has_h1`, the visible TOC rows and the sidebar width. viewmd caches `hasH1` once per document
