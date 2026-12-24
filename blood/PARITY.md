@@ -49,13 +49,19 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
   `xclip`/`xsel`, else OSC 52, with viewmd's `Copied N chars` status for 2.5 s; sidebar seam drag
   with the hover bar, double press resets; `m` and its help row, a flag that nothing reads, as
   in viewmd.
+- Links (31-35): link clicks in paragraphs, list items and table cells (not quotes) on press;
+  `#anchor` jumps by viewmd's slug ids, a relative `.md` link opens in place (with an optional
+  anchor), a missing file shows `Cannot open …`; `Backspace` and trail crumb clicks return with
+  the scroll restored; the trail row atop the overlay folds to `first › … › back › current` when
+  too wide. `e` opens the document on screen at the current heading's source line, with viewmd's
+  per-editor syntax, quoted command tokens and its `command not found` check.
 
 ## Deliberate differences
 
 - viewmd bugs not copied: extra blank `▌` rows between quote children, quotes dropped from JSON
   strings in highlighted code, the last character of a block lost when its last word overflows
   the row by one column, headings lifted from HTML listed at the end of the TOC (bviewmd keeps
-  document order), and broken TOC rows at narrow widths.
+  document order), broken TOC rows at narrow widths, and stray `#1e1e1e` spans on help panel rows.
 - Plain text after a styled span keeps the terminal's default color; OpenTUI switches it to
   `#ffffff`, so one viewmd paragraph shows two text colors (unreadable on a light theme).
 - `G` on a document with no headings leaves the last row at the top; viewmd scrolls it away.
@@ -90,20 +96,11 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
 | --- | ------------------ | ----------------------------------------------------------------------------------- | ---- | ------------------------------------------------------ |
 | 37  | Select auto-scroll | A drag held within 3 rows of the viewport edge scrolls at 6, 36 or 72 rows a second | S    | `tick_ms` redraws; scroll from `draw` while `dragging` |
 
-### Links and navigation
+### Links
 
-| #   | Item             | viewmd behavior                                                                  | Size | Blood support                         |
-| --- | ---------------- | -------------------------------------------------------------------------------- | ---- | ------------------------------------- |
-| 31  | Anchor links     | `#heading` link jumps in the document                                            | S    | Needs heading ids (GitHub slug rules) |
-| 32  | Local doc links  | Relative `.md` link opens in place on click                                      | M    | Yes                                   |
-| 33  | Back stack       | `Backspace` returns with scroll and current heading restored                     | M    | Yes                                   |
-| 34  | Breadcrumb trail | Row atop the overlay: origin first, current doc last, clickable crumbs, ellipsis | M    | Yes                                   |
-
-### Editor
-
-| #   | Item          | viewmd behavior                                                                                                                             | Size | Blood support                |
-| --- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ---- | ---------------------------- |
-| 35  | Line position | `{line}` and per-editor syntax (VS Code `-g f:N`, JetBrains `--line`, Sublime/Helix `f:N`, TextMate `-l`, else `+N`) at the current heading | S-M  | Needs row-to-source-line map |
+| #   | Item                  | viewmd behavior                                                | Size | Blood support                                                    |
+| --- | --------------------- | -------------------------------------------------------------- | ---- | ---------------------------------------------------------------- |
+| 38  | External link targets | External links carry an OSC 8 hyperlink (cmd-click opens them) | S-M  | `pkg/tui` cells have no hyperlink; needs a span attribute in tui |
 
 ## Not planned
 
@@ -116,7 +113,7 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
 2. Daily use: done.
 3. Search: done.
 4. Mouse: done (37 left).
-5. Links: 31-34, then 35.
+5. Links: done (38 left).
 6. Highlighting: 11.
 7. Diagrams: 17a and 18 (rasterize `pkg/mermaid`'s Scene), then 17b. 17b is the highest risk; do a
    throwaway spike on one type (sequence) first to size it.

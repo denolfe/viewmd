@@ -10,6 +10,8 @@ pub struct Pen {
     italic: bool = false,
     underline: bool = false,
     strike: bool = false,
+    /// 1-based index into `Doc.hrefs` for a clickable link; 0 for none.
+    link: u32 = 0,
 }
 
 /// A stretch of text in one `Pen`.
@@ -26,6 +28,8 @@ pub struct Doc {
     heading_rows: Vec<u64> = [],
     /// Searchable text of each block, in document order (viewmd's Projection).
     blocks: Vec<Block> = [],
+    /// Targets of clickable links (paragraphs and table cells); `Pen.link` indexes them from 1.
+    hrefs: Vec<str> = [],
     /// viewmd counts a bottom margin after the last block in its scroll height.
     end_margin: bool = false,
     /// A frontmatter table leads the document. viewmd tracks it as the first heading.

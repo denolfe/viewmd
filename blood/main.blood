@@ -96,7 +96,7 @@ pub fn main() -> u8 {
         if a.render || !std.sys.Stdio.is_tty(1) {
             let fzf_lines = std.sys.Env.var("FZF_PREVIEW_LINES") ?? ""
             let cap = resolve_max_lines(a.max_lines, fzf_lines, config.max_lines)
-            let doc = layout(src, std.num.min(content_max, render_width()))
+            let doc = layout(src, std.num.min(content_max, render_width()), !a.path.is_empty())
             let out = if cap > 0 { doc.to_ansi(cap) } else { doc.to_ansi() }
             return print_out(out)
         }
@@ -104,11 +104,14 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("bviewmd: no terminal for keys")
             return 1
         }
-        // Without a working directory the label falls back to the path as given.
-        let label = try { file_label(a.path, std.sys.cwd()?) } catch {
-            std.sys.IoError { .. } => file_label(a.path, ""),
+        // Without a working directory the label and link base fall back to the path as given.
+        let cwd = match (try std.sys.cwd()) {
+            .Ok(c) => c,
+            .Err(_) => "",
         }
-        run_viewer(move src, a.path, label, content_max)
+        let label = file_label(a.path, cwd)
+        let abs = if a.path.is_empty() || a.path.starts_with("/") || cwd.is_empty() { a.path.clone() } else { std.path.normalize(std.path.join(cwd, a.path)) }
+        run_viewer(move src, abs, label, content_max)
     }
 }
 
@@ -198,14 +201,15 @@ priv fn run_viewer(move src: str, path: str, label: str, content_max: u64) -> u8
             mut rt, mut state, config, wake, inbox,
             { mut s, mut v => draw(mut s, mut v) },
             { _, move _ => tui.Action.None },
-            { mut s, ev, _ => flush_copy(mut s, on_key(mut s, ev)) },
+            { mut s, ev, _ => flush_edit(mut s, flush_open(mut s, flush_copy(mut s, on_key(mut s, ev)))) },
         )
         if status != 0 { return 1 }
         if !state.edit { return 0 }
         state.edit = false
-        let err = open_editor(path)
+        // The editor opens the document on screen, which a link may have swapped in.
+        let err = open_editor(state.path, state.edit_line())
         if !err.is_empty() { state.say(err, false) }
-        let fresh = try { std.sys.Fs.read_text(path)? } catch {
+        let fresh = try { std.sys.Fs.read_text(state.path)? } catch {
             std.sys.IoError { .. } => state.src.clone(),
             std.Malformed { .. } => state.src.clone(),
         }
@@ -221,5 +225,32 @@ priv fn flush_copy(mut s: Viewer, act: tui.Action) -> tui.Action needs { std.sys
     let r = copy_to_clipboard(s.clip)
     let msg = copy_status(r, utf16_len(s.clip))
     if !msg.is_empty() { s.say(msg, r is .Copied) }
+    .Redraw
+}
+
+/// Reads the file a link click asked for and shows it, or reports viewmd's error.
+priv fn flush_open(mut s: Viewer, act: tui.Action) -> tui.Action needs { std.sys.Fs } {
+    if !s.open_pending { return act }
+    s.open_pending = false
+    let path = s.open_path.clone()
+    let src: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if src is .Some(text) {
+        s.follow_loaded(text, path, s.open_anchor.clone())
+    } else {
+        s.say("Cannot open ${file_label(path, "")}", false)
+    }
+    .Redraw
+}
+
+/// Keeps the viewer up with an error when the editor binary is missing, as viewmd does.
+priv fn flush_edit(mut s: Viewer, act: tui.Action) -> tui.Action needs { std.sys.Env, std.sys.Fs } {
+    if !s.edit { return act }
+    let err = missing_editor()
+    if err.is_empty() { return act }
+    s.edit = false
+    s.say(err, false)
     .Redraw
 }

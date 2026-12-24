@@ -31,6 +31,8 @@ pub enum Act {
     OpenEditor,
     /// viewmd binds `m` to a mouse flag that nothing reads; the mouse is always on.
     ToggleMouse,
+    /// Returns to the document a link left.
+    Back,
     StartSearch,
     NextMatch,
     PrevMatch,
@@ -60,6 +62,7 @@ pub fn hints() -> Vec<Hint> {
         Hint { keys: "Space / b", desc: "Page down / up", group: "Navigation" },
         Hint { keys: "g / G", desc: "Top / bottom", group: "Navigation" },
         Hint { keys: "n / N", desc: "Next / prev heading", group: "Navigation" },
+        Hint { keys: "Backspace", desc: "Back", group: "Navigation" },
         Hint { keys: "/", desc: "Search", group: "Search" },
         Hint { keys: "n / N", desc: "Next / prev match", group: "Search" },
         Hint { keys: "Esc", desc: "Clear search", group: "Search" },
@@ -103,6 +106,7 @@ priv fn map_viewer(code: u32, shift: bool, search_on: bool) -> Act {
     if code == '?' { return .ToggleHelp }
     if code == 'e' { return .OpenEditor }
     if code == 'm' { return .ToggleMouse }
+    if code == terminal.KEY_BACKSPACE { return .Back }
     .Noop
 }
 

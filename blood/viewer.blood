@@ -88,7 +88,26 @@ pub struct Viewer {
     seam_down_at: u64 = 0,
     seam_hover: bool = false,
     hit_term_w: u64 = 0,
+    /// Links: `ids` are the heading ids anchors name; `history` holds the documents a link left,
+    /// origin first. A click on a link to another file leaves `open_path` (and its heading
+    /// `open_anchor`) for the run loop to read.
+    ids: Vec<str> = [],
+    history: Vec<Back> = [],
+    open_path: str = "",
+    open_anchor: str = "",
+    open_pending: bool = false,
 }
+
+/// A document a link left, kept to show it again where it was.
+pub struct Back {
+    src: str,
+    path: str,
+    label: str,
+    top: u64,
+}
+
+/// The overlay's trail row, above the ancestor rows once a link has opened another document.
+pub const TRAIL_ROW: u64 = 0xfffffffffffffffe
 
 pub const NOTICE_NS: u64 = 2_500_000_000
 
@@ -97,8 +116,96 @@ pub fn Viewer.new(move src: str, path: str = "") -> Viewer {
     let expanded: Vec<bool> = []
     for _ in 0..toc.len() { expanded.push(true) }
     let h1 = has_h1(toc)
-    Viewer { src, path: path.clone(), label: file_label(path, ""), toc, h1, expanded, doc: Doc { runs: [], line_starts: [0] } }
+    let ids = heading_ids(toc)
+    Viewer { src, path: path.clone(), label: file_label(path, ""), toc, h1, expanded, ids, doc: Doc { runs: [], line_starts: [0] } }
 }
+
+/// Follows a clicked link as viewmd does: an anchor jumps, a link to this file jumps or goes to
+/// the top, a link to another markdown file asks the run loop to open it, anything else is ignored.
+pub fn Viewer.follow(mut s: Viewer, href: str) -> tui.Action {
+    match classify_href(href, dir_of(s.path), !s.path.is_empty()) {
+        .Ignore => .None,
+        .Anchor { id } => s.jump_to_id(id),
+        .File { path, anchor } => {
+            if path != s.path {
+                s.open_path = path
+                s.open_anchor = anchor
+                s.open_pending = true
+                return .None
+            }
+            if !anchor.is_empty() { return s.jump_to_id(anchor) }
+            s.focus = .Viewer
+            s.pinned = NO_HEADING
+            s.top = 0
+            .Redraw
+        },
+    }
+}
+
+/// Shows `src`, read from `path` for a followed link, and pushes the current document on the
+/// back stack. Parks heading `anchor` at the fold when it exists, else shows the top.
+pub fn Viewer.follow_loaded(mut s: Viewer, move src: str, path: str, anchor: str) {
+    s.history.push(Back { src: s.src.clone(), path: s.path.clone(), label: s.label.clone(), top: s.top })
+    s.swap_in(move src, path, file_label(path, ""))
+    let i = index_of_id(s.ids, anchor)
+    if anchor.is_empty() || i == NO_HEADING { return }
+    s.jump(i)
+    // After a swap viewmd takes the current heading from the scroll, not from the pin.
+    s.pinned = NO_HEADING
+}
+
+/// Returns to document `index` of the back stack (the last one for Backspace), dropping the
+/// documents after it, at the scroll it had.
+pub fn Viewer.back_to(mut s: Viewer, index: u64) -> tui.Action {
+    if index >= s.history.len() { return .None }
+    let e = s.history[index].clone()
+    s.history.truncate(index)
+    s.swap_in(e.src.clone(), e.path, e.label)
+    s.top = std.num.min(e.top, s.max_top())
+    .Redraw
+}
+
+/// Replaces the document and resets what viewmd resets on a swap: focus, search, selection,
+/// TOC expansion and cursor. Lays out at once so a heading can be pinned before the next draw.
+priv fn Viewer.swap_in(mut s: Viewer, move src: str, path: str, label: str) {
+    let toc = outline(src)
+    s.expanded.clear()
+    for _ in 0..toc.len() { s.expanded.push(true) }
+    s.ids = heading_ids(toc)
+    s.h1 = has_h1(toc)
+    s.toc = toc
+    s.src = src
+    s.path = path.clone()
+    s.label = label.clone()
+    s.focus = .Viewer
+    s.clear_search()
+    s.cursor = NO_HEADING
+    s.pinned = NO_HEADING
+    s.top = 0
+    s.toc_top = 0
+    s.toc_followed = NO_HEADING
+    s.toc_term_w = 0
+    s.toc_fit_w = 0
+    s.sel_marks.clear()
+    s.dragging = false
+    if s.width > 0 { s.doc = layout(s.src, s.width, !s.path.is_empty()) }
+}
+
+priv fn Viewer.jump_to_id(mut s: Viewer, id: str) -> tui.Action {
+    let i = index_of_id(s.ids, id)
+    if i == NO_HEADING { return .None }
+    s.jump(i)
+    s.focus = .Viewer
+    .Redraw
+}
+
+priv fn index_of_id(ids: Vec<str>, id: str) -> u64 {
+    for i in 0..ids.len() { if ids[i] == id { return i } }
+    NO_HEADING
+}
+
+/// 1 while the trail row shows (a link has opened another document), else 0.
+pub fn Viewer.trail(s: Viewer) -> u64 { if s.history.is_empty() { 0 } else { 1 } }
 
 /// Swaps in edited source. Keeps the scroll position; the next draw lays it out again.
 pub fn Viewer.reload(mut s: Viewer, move src: str) {
@@ -110,6 +217,7 @@ pub fn Viewer.reload(mut s: Viewer, move src: str) {
     }
     s.src = src
     s.h1 = has_h1(toc)
+    s.ids = heading_ids(toc)
     s.toc = toc
     s.width = 0
     s.pinned = NO_HEADING
@@ -128,7 +236,7 @@ pub fn Viewer.max_top(s: Viewer) -> u64 {
 pub fn Viewer.scroll_size(s: Viewer) -> u64 {
     let n = s.doc.line_count()
     if s.toc.is_empty() { return n + (if s.height > 1 { s.height - 1 } else { 0 }) }
-    let reserve = offset_for(s.toc, s.toc.len() - 1, s.h1)
+    let reserve = offset_for(s.toc, s.toc.len() - 1, s.h1, s.trail())
     let tail = if s.height > reserve { s.height - reserve } else { 0 }
     n + (if s.doc.end_margin { 1 } else { 0 }) + tail
 }
@@ -136,8 +244,8 @@ pub fn Viewer.scroll_size(s: Viewer) -> u64 {
 /// Current heading and the overlay height it implies.
 pub fn Viewer.current(s: Viewer) -> (u64, u64) {
     if s.toc.is_empty() || s.doc.heading_rows.len() != s.toc.len() { return (NO_HEADING, 0) }
-    if s.pinned != NO_HEADING { return (s.pinned, offset_for(s.toc, s.pinned, s.h1)) }
-    resolve_current(s.toc, s.doc.heading_rows, s.top, s.h1, s.doc.front)
+    if s.pinned != NO_HEADING { return (s.pinned, offset_for(s.toc, s.pinned, s.h1, s.trail())) }
+    resolve_current(s.toc, s.doc.heading_rows, s.top, s.h1, s.doc.front, s.trail())
 }
 
 /// Draws content, sticky rows and the scrollbar, the TOC sidebar on the right, the help panel
@@ -159,7 +267,8 @@ pub fn draw(mut s: Viewer, mut v: tui.View<u8>) {
     s.top = std.num.min(s.top, s.max_top())
 
     let (cur, offset) = s.current()
-    let sticky = sticky_rows(s.toc, s.doc.heading_rows, cur, s.top, offset, s.height, s.h1)
+    let sticky: Vec<u64> = if s.history.is_empty() { [] } else { [TRAIL_ROW] }
+    for r in sticky_rows(s.toc, s.doc.heading_rows, cur, s.top, offset, s.height, s.h1) { sticky.push(r) }
     let help_lines = if s.help { help_columns(term_w) } else { [] }
     let help_h = if s.help { std.num.min(help_height(help_lines), s.height) } else { 0 }
     let main_h = s.height - help_h
@@ -176,8 +285,9 @@ pub fn draw(mut s: Viewer, mut v: tui.View<u8>) {
             v.col(tui.Box { width: tui.Sizing.fixed(1), height: tui.Sizing.fill() }) { mut v =>
                 // The thumb sizes by the real content: the scroll height less the tail.
                 let real = s.doc.line_count() + (if s.doc.end_margin { 1 } else { 0 })
-                let ticks = if real > s.height { track_ticks(s.matches, s.index, s.scroll_size(), main_h) } else { [] }
-                draw_scrollbar(mut v, real, s.height, s.top, s.max_top(), main_h, ticks)
+                let ticks = if real > s.height { track_ticks(s.matches, s.index, s.scroll_size(), s.height) } else { [] }
+                // The help panel covers the viewer's foot, so the track keeps the viewer's full height.
+                draw_scrollbar(mut v, real, s.height, s.top, s.max_top(), s.height, ticks, main_h)
             }
             if shown { draw_sidebar(mut s, mut v, cur, main_h) }
         }
@@ -265,6 +375,7 @@ pub fn Viewer.apply(mut s: Viewer, act: Act) -> tui.Action {
             .Redraw
         },
         .ToggleMouse => .None,
+        .Back => if s.history.is_empty() { .None } else { s.back_to(s.history.len() - 1) },
         .NextMatch => s.step_match(true),
         .PrevMatch => s.step_match(false),
         .ClearSearch => {
@@ -379,6 +490,8 @@ priv fn Viewer.click(mut s: Viewer, kind: u8, button: u8, x: u64, y: u64) -> tui
     if x >= s.hit_w { return .None }
     if y >= s.hit_sticky.len() {
         let row = s.top + y
+        let link = link_at(s.doc, row, x)
+        if link > 0 { return s.follow(s.doc.hrefs[link - 1]) }
         if hits_text(s.doc, row, x) {
             s.sel = Sel { ar: row, ac: x, fr: row, fc: x }
             s.dragging = true
@@ -388,6 +501,7 @@ priv fn Viewer.click(mut s: Viewer, kind: u8, button: u8, x: u64, y: u64) -> tui
     // The search bar covers the right end of the top row.
     if s.search_on && y == 0 && x + std.num.min(SEARCH_BAR_W, s.hit_w) >= s.hit_w { return .None }
     let id = s.hit_sticky[y]
+    if id == TRAIL_ROW { return s.click_trail(x) }
     if id == NO_HEADING { return s.scroll_to(0) }
     s.jump(id)
     s.focus = .Viewer
@@ -492,8 +606,9 @@ priv fn Viewer.jump_to_match(mut s: Viewer) {
 
 /// Parks heading `i` just below its ancestor rows.
 pub fn Viewer.jump(mut s: Viewer, i: u64) {
+    if i >= s.doc.heading_rows.len() { return }
     let row = s.doc.heading_rows[i]
-    let lift = PIN_TOP_OFFSET + offset_for(s.toc, i, s.h1)
+    let lift = PIN_TOP_OFFSET + offset_for(s.toc, i, s.h1, s.trail())
     s.top = std.num.min(if row > lift { row - lift } else { 0 }, s.max_top())
     s.pinned = i
 }
@@ -529,7 +644,7 @@ priv fn Viewer.refresh_toc(mut s: Viewer, term_w: u64) {
 priv fn Viewer.relayout(mut s: Viewer, w: u64) {
     let (cur, _) = s.current()
     let old_row = if cur != NO_HEADING { s.doc.heading_rows[cur] } else { 0 }
-    s.doc = layout(s.src, w)
+    s.doc = layout(s.src, w, !s.path.is_empty())
     s.width = w
     if s.search_on { s.refresh_search(s.index) }
     s.sel_marks.clear()
@@ -588,7 +703,7 @@ priv fn draw_content(s: Viewer, mut v: tui.View<u8>, sticky: Vec<u64>, rows: u64
         let bar = r == 0 && bar_w > 0
         if r < sticky.len() {
             let bw = if bar { bar_w } else { 0 }
-            draw_sticky_row(s, mut v, sticky[r], sticky_w - bw, bw)
+            if sticky[r] == TRAIL_ROW { draw_trail_row(s, mut v, sticky_w - bw, bw, sticky.len() > 1) } else { draw_sticky_row(s, mut v, sticky[r], sticky_w - bw, bw) }
             continue
         }
         let i = s.top + r
@@ -685,7 +800,8 @@ priv fn first_mark(marks: Vec<Mark>, row: u64) -> u64 {
 }
 
 /// viewmd's search bar: `/pattern` and a right-aligned `k of N` counter. It takes the overlay's
-/// background when it covers an overlay row, and turns red when the pattern matches nothing.
+/// background while ancestor rows show, as viewmd blends it, and turns red when the pattern
+/// matches nothing.
 priv fn draw_search_bar(s: Viewer, mut v: tui.View<u8>, w: u64, on_overlay: bool) {
     let miss = !s.pattern.is_empty() && s.matches.is_empty()
     let bg = if miss { tui.Color.hex(RGB_RED) } else if on_overlay { tui.Color.hex(RGB_STICKY_BG) } else { tui.Color.hex(RGB_BG) }
@@ -714,8 +830,8 @@ priv fn draw_search_bar(s: Viewer, mut v: tui.View<u8>, w: u64, on_overlay: bool
 
 /// OpenTUI's slider in half cells, as viewmd patches it: the thumb is sized by the `real` content
 /// rows (the tail excluded) while the position spans the whole scroll `range`. The slider caps
-/// its viewport at `range`. Hidden when nothing scrolls.
-priv fn draw_scrollbar(mut v: tui.View<u8>, real: u64, viewport: u64, top: u64, range: u64, rows: u64, ticks: Vec<(u64, u64, bool)>) {
+/// its viewport at `range`. Hidden when nothing scrolls. Only the top `shown` rows are drawn.
+priv fn draw_scrollbar(mut v: tui.View<u8>, real: u64, viewport: u64, top: u64, range: u64, rows: u64, ticks: Vec<(u64, u64, bool)>, shown: u64 = 0xffffffffffffffff) {
     if range == 0 || rows == 0 { return }
     let track = 2 * rows
     let size = range + viewport
@@ -726,7 +842,7 @@ priv fn draw_scrollbar(mut v: tui.View<u8>, real: u64, viewport: u64, top: u64, 
     let end = start + len
     let style = tui.Style { foreground: tui.Color.hex(RGB_SCROLL_THUMB), background: tui.Color.hex(RGB_SCROLL_TRACK) }
     let t: u64 = 0
-    for r in 0..rows {
+    for r in 0..std.num.min(rows, shown) {
         let upper = 2 * r >= start && 2 * r < end
         let lower = 2 * r + 1 >= start && 2 * r + 1 < end
         while t < ticks.len() && ticks[t].0 < r { t += 1 }
@@ -762,6 +878,51 @@ priv fn draw_sticky_row(s: Viewer, mut v: tui.View<u8>, id: u64, w: u64, bar_w: 
         v.span(" ".repeat(w - std.num.min(w, used + 2)), tui.Style { background: bg })
         if bar_w > 0 { draw_search_bar(s, mut v, bar_w, true) }
     }
+}
+
+/// The trail row: earlier documents muted, the current one bold, ` › ` between them.
+priv fn draw_trail_row(s: Viewer, mut v: tui.View<u8>, w: u64, bar_w: u64, has_ancestors: bool) {
+    let bg = tui.Color.hex(RGB_STICKY_BG)
+    let pad_r: u64 = if bar_w > 0 { 0 } else { 2 }
+    let avail = if w > 2 + pad_r { w - 2 - pad_r } else { 0 }
+    let row: Vec<Run> = []
+    let crumbs = s.crumbs()
+    for i in 0..crumbs.len() {
+        if i > 0 { row.push(Run { text: TRAIL_SEP, pen: Pen { fg: RGB_MUTED, bg: RGB_STICKY_BG } }) }
+        let c = crumbs[i]
+        let pen = if c.kind == .Current { Pen { fg: RGB_HEADING, bg: RGB_STICKY_BG, bold: true } } else { Pen { fg: RGB_MUTED, bg: RGB_STICKY_BG } }
+        row.push(Run { text: c.label.clone(), pen })
+    }
+    v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v =>
+        v.span("  ", tui.Style { background: bg })
+        let used = draw_runs_clipped(mut v, row, avail)
+        v.span(" ".repeat(w - std.num.min(w, used + 2)), tui.Style { background: bg })
+        if bar_w > 0 { draw_search_bar(s, mut v, bar_w, has_ancestors) }
+    }
+}
+
+/// Trail labels, origin first, fit to the content width as viewmd fits them.
+priv fn Viewer.crumbs(s: Viewer) -> Vec<Crumb> {
+    let labels: Vec<str> = []
+    for e in s.history { labels.push(e.label.clone()) }
+    labels.push(s.label.clone())
+    document_trail(labels, if s.width > 3 { s.width - 3 } else { 0 })
+}
+
+/// A click on an earlier document's crumb returns to it; the current one and `…` do nothing.
+priv fn Viewer.click_trail(mut s: Viewer, x: u64) -> tui.Action {
+    let at: u64 = 2
+    let crumbs = s.crumbs()
+    for i in 0..crumbs.len() {
+        if i > 0 { at += cols(TRAIL_SEP) }
+        let c = crumbs[i]
+        let w = cols(c.label)
+        if x >= at && x < at + w {
+            return if c.kind == .Back || c.kind == .Past { s.back_to(c.index) } else { .None }
+        }
+        at += w
+    }
+    .None
 }
 
 /// The sidebar column: wrapped TOC rows and, when they overflow, a scrollbar on its right edge.
@@ -953,13 +1114,15 @@ priv fn help_height(cols: Vec<Vec<HelpLine>>) -> u64 {
 
 /// A drawer above the status line, across the full width. It is modal, so keys only close it.
 priv fn draw_help(mut v: tui.View<u8>, cols: Vec<Vec<HelpLine>>, h: u64, w: u64) {
-    let border = tui.Style { foreground: tui.Color.hex(RGB_BORDER) }
+    // viewmd paints the title row in its theme background.
+    let bg = tui.Color.hex(RGB_BG)
+    let border = tui.Style { foreground: tui.Color.hex(RGB_BORDER), background: bg }
     let rule_n = if w > cols_of(HELP_TITLE) + 3 { w - cols_of(HELP_TITLE) - 3 } else { 0 }
     let col_w = w / std.num.max(cols.len(), 1)
     v.col(tui.Box { width: tui.Sizing.fill(), height: tui.Sizing.fixed(h.to_u16()) }) { mut v =>
         v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v =>
             v.span("━ ", border)
-            v.span(HELP_TITLE, tui.Style { foreground: tui.Color.hex(RGB_HEADING), bold: true })
+            v.span(HELP_TITLE, tui.Style { foreground: tui.Color.hex(RGB_HEADING), background: bg, bold: true })
             v.span(" ${"━".repeat(rule_n)}", border)
         }
         v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v => v.span("") }
@@ -1010,4 +1173,10 @@ priv fn style_of(p: Pen) -> tui.Style {
 
 priv fn ink(rgb: u32) -> tui.Color {
     if rgb == NO_INK { tui.Color {} } else { tui.Color.hex(rgb) }
+}
+
+/// Source line of the current heading for the editor's `{line}`, or 0 when there is none.
+pub fn Viewer.edit_line(s: Viewer) -> u64 {
+    let (cur, _) = s.current()
+    if cur >= s.toc.len() { 0 } else { s.toc[cur].line }
 }

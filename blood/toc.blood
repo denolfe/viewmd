@@ -19,6 +19,10 @@ pub struct TocEntry {
     parent: u64,
     depth: u64 = 0,
     parts: Vec<Run> = [],
+    /// The heading's source text, which its id slugs as viewmd's does.
+    raw: str = "",
+    /// 1-based source line, 0 when the heading has none (it came from HTML).
+    line: u64 = 0,
 }
 
 /// Headings of `src`, in the same order `layout` records their rows.
@@ -28,41 +32,64 @@ pub fn outline(src: str) -> Vec<TocEntry> {
     let fm = split_frontmatter(src)
     let body = if fm.body > 0 { src[fm.body..src.len()].clone() } else { src.clone() }
     outline_into(mut toc, mut open, body)
+    number_lines(mut toc, src, fm.body)
     toc
+}
+
+/// Turns each heading's byte offset in the body into its 1-based line in `src`, counting the
+/// frontmatter, for the editor's `{line}`.
+priv fn number_lines(mut toc: Vec<TocEntry>, src: str, body_at: u64) {
+    let bs: [u8] = src
+    let at: u64 = 0
+    let line: u64 = 1
+    for i in 0..toc.len() {
+        if toc[i].line == NO_LINE { toc[i].line = 0; continue }
+        let to = std.num.min(body_at + toc[i].line, bs.len())
+        while at < to {
+            if bs[at] == 10u8 { line += 1 }
+            at += 1
+        }
+        toc[i].line = line
+    }
 }
 
 /// Adds the headings of `src`, including those of HTML blocks `layout` re-reads as markdown.
 priv fn outline_into(mut toc: Vec<TocEntry>, mut open: Vec<i64>, src: str) {
     md.parse_events(src, .Gfm) { batch, mut sc =>
-        for ev in batch.events {
+        for i in 0..batch.events.len() {
+            let ev = batch.events[i]
             if ev is .Raw { text } {
                 let html = bytes_str(text.slice(batch.text))
                 let (kind, _) = classify_raw(mut open, html)
                 if kind == .Lift { outline_lifted(mut toc, html_to_markdown(html)) }
             }
-            if ev is .Heading { level, text } { push_entry(mut toc, level, text.slice(batch.text), mut sc) }
+            if ev is .Heading { level, text } { push_entry(mut toc, level, text.slice(batch.text), mut sc, batch.sources[i].start) }
         }
     }
 }
 
 /// Headings of markdown lifted from HTML. Its tags are stripped, so it holds no HTML to lift.
+/// They have no source line: viewmd's lexer sees them only as HTML.
 priv fn outline_lifted(mut toc: Vec<TocEntry>, src: str) {
     md.parse_events(src, .Gfm) { batch, mut sc =>
         for ev in batch.events {
-            if ev is .Heading { level, text } { push_entry(mut toc, level, text.slice(batch.text), mut sc) }
+            if ev is .Heading { level, text } { push_entry(mut toc, level, text.slice(batch.text), mut sc, NO_LINE) }
         }
     }
 }
 
-priv fn push_entry(mut toc: Vec<TocEntry>, level: u64, text: [u8], mut sc: md.Inlines) {
+/// `at` is the heading's byte offset in the body, which `number_lines` makes a line.
+priv fn push_entry(mut toc: Vec<TocEntry>, level: u64, text: [u8], mut sc: md.Inlines, at: u64) {
     let st = Inl { pens: [Pen {}] }
     sc.parse(text) { iev => on_toc_inline(mut st, iev) }
     let plain = ""
     for r in st.segs { if !is_pill_cap(r) { plain.push(r.text) } }
     let parent = parent_for(toc, level)
     let depth = if parent == NO_HEADING { 0 } else { toc[parent].depth + 1 }
-    toc.push(TocEntry { level, text: plain, parent, depth, parts: move st.segs })
+    toc.push(TocEntry { level, text: plain, parent, depth, parts: move st.segs, raw: bytes_str(text), line: at })
 }
+
+priv const NO_LINE: u64 = 0xffffffffffffffff
 
 pub fn has_h1(toc: Vec<TocEntry>) -> bool {
     for e in toc { if e.level == 1 { return true } }
@@ -115,10 +142,10 @@ pub fn toc_indent(level: u64) -> u64 {
 }
 
 /// Rows the sticky overlay covers once `i` is current and in view: its ancestors, plus the
-/// file-label row when the document has no H1.
-pub fn offset_for(toc: Vec<TocEntry>, i: u64, h1: bool) -> u64 {
+/// file-label row when the document has no H1, and the trail row (`trail`, 0 or 1) after a link.
+pub fn offset_for(toc: Vec<TocEntry>, i: u64, h1: bool, trail: u64 = 0) -> u64 {
     let n = toc[i].depth
-    if n > 0 && !h1 { n + 1 } else { n }
+    trail + (if n > 0 && !h1 { n + 1 } else { n })
 }
 
 /// Last heading whose row is at or above `fold` (plus slack), else the first heading, or
@@ -131,13 +158,13 @@ pub fn near_top(rows: Vec<u64>, fold: u64, front: bool = false) -> u64 {
 
 /// Current heading at scroll `top`. Heading and overlay height depend on each other, so this
 /// iterates to a fixed point and stops if an offset repeats (a shallow heading at a deep one's fold).
-priv fn resolve_current(toc: Vec<TocEntry>, rows: Vec<u64>, top: u64, h1: bool, front: bool = false) -> (u64, u64) {
+priv fn resolve_current(toc: Vec<TocEntry>, rows: Vec<u64>, top: u64, h1: bool, front: bool = false, trail: u64 = 0) -> (u64, u64) {
     if rows.is_empty() { return (NO_HEADING, 0) }
     let offset: u64 = 0
     let seen: Vec<u64> = []
     while true {
         let at = near_top(rows, top + offset, front)
-        let next = if at == NO_HEADING { 0 } else { offset_for(toc, at, h1) }
+        let next = if at == NO_HEADING { 0 } else { offset_for(toc, at, h1, trail) }
         if next == offset || seen.contains(next) { break }
         seen.push(offset)
         offset = next
