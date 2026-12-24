@@ -1,0 +1,84 @@
+namespace bviewmd
+
+pub struct Args {
+    render: bool = false,
+    path: str = "",
+}
+
+pub fn parse_args(words: Vec<str>) -> Args {
+    let a = Args {}
+    for w in words {
+        if w == "--render" || w == "-r" {
+            a.render = true
+        } else if a.path.is_empty() {
+            a.path = w.clone()
+        }
+    }
+    a
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let a = parse_args(std.os.args())
+        if a.path.is_empty() {
+            std.sys.Stdio.eprintln("usage: bviewmd [--render] FILE")
+            return 2
+        }
+        let src = try { std.sys.Fs.read_text(a.path)? } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bviewmd: ${a.path}: $kind")
+                return 2
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bviewmd: ${a.path}: not UTF-8")
+                return 2
+            },
+        }
+        if a.render || !std.sys.Stdio.is_tty(1) {
+            let out = md.to_ansi(src, render_width())
+            // A closed pipe (`bviewmd -r file | head`) is a clean exit; other write errors are not.
+            return try {
+                let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
+                0
+            } catch {
+                std.sys.IoError { .. } => 1,
+            }
+        }
+        run_viewer(move src)
+    }
+}
+
+/// `FZF_PREVIEW_COLUMNS`, then the terminal width, then 80.
+priv fn render_width() -> u64 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    if std.sys.Env.var("FZF_PREVIEW_COLUMNS") is .Some(v) {
+        let n: Option<u64> = try std.num.parse_u64(v)
+        if n is .Some(cols) && cols > 0 { return cols }
+    }
+    if !std.sys.Stdio.is_tty(1) { return 80 }
+    let ws = try std.os.term_winsize(1)
+    match ws {
+        .Ok(w) if w.cols > 0 => w.cols.to_u64(),
+        _ => 80,
+    }
+}
+
+priv fn run_viewer(move src: str) -> u8 needs { std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let config = tui.RunConfig { title: "bviewmd", mouse: false }
+    let (cols, rows) = match (try std.os.term_winsize(1)) {
+        .Ok(w) => (w.cols, w.rows),
+        .Err(_) => (80u16, 24u16),
+    }
+    let rt = tui.Runtime.new<u8>(cols, rows, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(inbox)
+    let state = Viewer.new(move src)
+    let status = tui.run(
+        mut rt, mut state, config, wake, inbox,
+        { mut s, mut v => draw(mut s, mut v) },
+        { _, move _ => tui.Action.None },
+        { mut s, ev, _ => on_key(mut s, ev) },
+    )
+    if status == 0 { 0 } else { 1 }
+}

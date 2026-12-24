@@ -1,0 +1,43 @@
+#!/usr/bin/expect -f
+# usage: interactive.exp RSS_PREFIX KEYS MARKER CMD
+# Session 1: time to first paint, then KEYS `j` presses and `q` sent in one burst until exit.
+# Session 2: `q` only, to show the quit cost inside the burst time.
+# Peak RSS of each session goes to RSS_PREFIX.burst / RSS_PREFIX.quit (from /usr/bin/time -l).
+set rss [lindex $argv 0]
+set keys [lindex $argv 1]
+set marker [lindex $argv 2]
+set cmd [lindex $argv 3]
+set timeout 60
+set stty_init "rows 40 cols 100"
+log_user 0
+
+proc open_app {cmd marker rss_file} {
+    global spawn_id
+    set t0 [clock milliseconds]
+    spawn sh -c "/usr/bin/time -l $cmd 2> $rss_file"
+    expect -ex $marker {} timeout { puts "TIMEOUT waiting for first paint"; exit 1 }
+    set first [expr {[clock milliseconds] - $t0}]
+    # Both apps swallow the first key during the terminal capability handshake.
+    sleep 0.3
+    send "x"
+    sleep 0.3
+    expect -re ".*"
+    return $first
+}
+
+set first [open_app $cmd $marker "$rss.burst"]
+set t0 [clock milliseconds]
+send [string repeat "j" $keys]
+send "q"
+expect eof
+set burst [expr {[clock milliseconds] - $t0}]
+catch wait
+
+open_app $cmd $marker "$rss.quit"
+set t0 [clock milliseconds]
+send "q"
+expect eof
+set quit [expr {[clock milliseconds] - $t0}]
+catch wait
+
+puts "first_paint_ms=$first burst_ms=$burst quit_ms=$quit"

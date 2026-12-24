@@ -1,0 +1,11 @@
+Package {
+    name: "bviewmd"
+    version: "0.1.0"
+    entry: "bviewmd.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "md", source: .Blood },
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+    ]
+    grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
+}

@@ -1,0 +1,79 @@
+namespace bviewmd
+
+/// Interactive scroll state. `doc` is rendered at `width`; `height` is the last drawn viewport.
+pub struct Viewer {
+    src: str,
+    doc: Doc,
+    width: u16 = 0u16,
+    height: u16 = 0u16,
+    top: u64 = 0,
+}
+
+pub fn Viewer.new(move src: str) -> Viewer {
+    Viewer { src, doc: parse_ansi("") }
+}
+
+pub fn Viewer.max_top(s: Viewer) -> u64 {
+    let n = s.doc.line_count()
+    let h = s.height.to_u64()
+    if n > h { n - h } else { 0 }
+}
+
+/// Draws only the lines inside the viewport. Re-renders the markdown when the width changes.
+pub fn draw(mut s: Viewer, mut v: tui.View<u8>) {
+    let w = v.width()
+    if w != s.width {
+        s.doc = parse_ansi(md.to_ansi(s.src, w.to_u64()))
+        s.width = w
+    }
+    s.height = v.height()
+    s.top = std.num.min(s.top, s.max_top())
+    let end = std.num.min(s.top + s.height.to_u64(), s.doc.line_count())
+    v.col(tui.Box.fill()) { mut v =>
+        for i in s.top..end {
+            let (from, to) = s.doc.line_range(i)
+            v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v =>
+                for r in from..to {
+                    let run = s.doc.runs[r]
+                    v.span(run.text, style_of(run.pen))
+                }
+            }
+        }
+    }
+}
+
+/// Maps one key to a scroll change. Returns `.Quit`, `.Redraw` or `.None`.
+pub fn on_key(mut s: Viewer, ev: terminal.Event) -> tui.Action {
+    let .Key { code, mods: _, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    let page = std.num.max(s.height.to_u64(), 1)
+    let before = s.top
+    if code == 'q' || code == terminal.KEY_ESCAPE { return .Quit }
+    if code == 'j' || code == terminal.KEY_DOWN {
+        s.top = std.num.min(s.top + 1, s.max_top())
+    } else if code == 'k' || code == terminal.KEY_UP {
+        s.top = if s.top > 0 { s.top - 1 } else { 0 }
+    } else if code == 'g' || code == terminal.KEY_HOME {
+        s.top = 0
+    } else if code == 'G' || code == terminal.KEY_END {
+        s.top = s.max_top()
+    } else if code == ' ' || code == terminal.KEY_PAGE_DOWN {
+        s.top = std.num.min(s.top + page, s.max_top())
+    } else if code == 'b' || code == terminal.KEY_PAGE_UP {
+        s.top = if s.top > page { s.top - page } else { 0 }
+    }
+    if s.top != before { .Redraw } else { .None }
+}
+
+priv fn style_of(p: Pen) -> tui.Style {
+    tui.Style {
+        foreground: p.fg,
+        background: p.bg,
+        bold: p.bold,
+        dim: p.dim,
+        italic: p.italic,
+        underline: p.underline,
+        reverse: p.reverse,
+        strike: p.strike,
+    }
+}

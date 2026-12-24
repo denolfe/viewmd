@@ -1,0 +1,158 @@
+namespace bviewmd
+
+/// Text attributes and colors one SGR state carries.
+@derive(Copy, std.Eq, std.Show)
+pub struct Pen {
+    fg: tui.Color = tui.Color {},
+    bg: tui.Color = tui.Color {},
+    bold: bool = false,
+    dim: bool = false,
+    italic: bool = false,
+    underline: bool = false,
+    reverse: bool = false,
+    strike: bool = false,
+}
+
+/// A stretch of text in one `Pen`.
+pub struct Run {
+    text: str,
+    pen: Pen,
+}
+
+/// ANSI text split into lines of styled runs. Line `i` owns `runs[line_starts[i]..line_starts[i + 1]]`.
+pub struct Doc {
+    runs: Vec<Run>,
+    line_starts: Vec<u64>,
+}
+
+pub fn Doc.line_count(d: Doc) -> u64 {
+    d.line_starts.len() - 1
+}
+
+/// Runs of line `i` as an index range into `d.runs`.
+pub fn Doc.line_range(d: Doc, i: u64) -> (u64, u64) {
+    (d.line_starts[i], d.line_starts[i + 1])
+}
+
+/// Parses SGR (`ESC [ ... m`) sequences into styled runs. Other escape sequences are dropped.
+/// A trailing newline does not open an empty last line.
+pub fn parse_ansi(s: str) -> Doc {
+    let runs: Vec<Run> = []
+    let line_starts: Vec<u64> = [0]
+    let pen = Pen {}
+    let n = s.len()
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '\n' {
+            push_run(mut runs, s, seg, i, pen)
+            line_starts.push(runs.len())
+            i += 1
+            seg = i
+            continue
+        }
+        if b != 0x1bu8 {
+            i += 1
+            continue
+        }
+        push_run(mut runs, s, seg, i, pen)
+        let end = sequence_end(s, i)
+        if end - i >= 3 && s.byte(i + 1) == '[' && s.byte(end - 1) == 'm' {
+            apply_sgr(mut pen, s, i + 2, end - 1)
+        }
+        i = end
+        seg = i
+    }
+    push_run(mut runs, s, seg, n, pen)
+    let last = line_starts[line_starts.len() - 1]
+    if last != runs.len() || !s.ends_with("\n") {
+        line_starts.push(runs.len())
+    }
+    Doc { runs, line_starts }
+}
+
+priv fn push_run(mut runs: Vec<Run>, s: str, from: u64, to: u64, pen: Pen) {
+    if to > from { runs.push(Run { text: s[from..to].clone(), pen }) }
+}
+
+/// End of the escape sequence that starts at `at` (exclusive). CSI ends at a final byte `0x40..=0x7e`.
+priv fn sequence_end(s: str, at: u64) -> u64 {
+    let n = s.len()
+    if at + 1 >= n { return n }
+    if s.byte(at + 1) != '[' { return at + 2 }
+    let j: u64 = at + 2
+    while j < n {
+        let c = s.byte(j)
+        if c >= 0x40u8 && c <= 0x7eu8 { return j + 1 }
+        j += 1
+    }
+    n
+}
+
+priv fn apply_sgr(mut pen: Pen, s: str, from: u64, to: u64) {
+    let params: Vec<u64> = []
+    let cur: u64 = 0
+    for j in from..to {
+        let c = s.byte(j)
+        if c == ';' || c == ':' {
+            params.push(cur)
+            cur = 0
+        } else if c >= '0' && c <= '9' {
+            cur = cur * 10 + (c - '0').to_u64()
+        }
+    }
+    params.push(cur)
+    let k: u64 = 0
+    while k < params.len() {
+        let p = params[k]
+        if p == 38 || p == 48 {
+            let (color, used) = extended_color(params, k + 1)
+            if p == 38 { pen.fg = color } else { pen.bg = color }
+            k += 1 + used
+            continue
+        }
+        apply_code(mut pen, p)
+        k += 1
+    }
+}
+
+/// Reads `5;n` or `2;r;g;b` after a 38/48 code; returns the color and the params it used.
+priv fn extended_color(params: Vec<u64>, at: u64) -> (tui.Color, u64) {
+    let n = params.len()
+    if at >= n { return (tui.Color {}, 0) }
+    if params[at] == 5 && at + 1 < n {
+        return (tui.Color.palette(params[at + 1].to_u8()), 2)
+    }
+    if params[at] == 2 && at + 3 < n {
+        return (tui.Color.rgb(params[at + 1].to_u8(), params[at + 2].to_u8(), params[at + 3].to_u8()), 4)
+    }
+    (tui.Color {}, 1)
+}
+
+priv fn apply_code(mut pen: Pen, p: u64) {
+    match p {
+        0 => pen = Pen {},
+        1 => pen.bold = true,
+        2 => pen.dim = true,
+        3 => pen.italic = true,
+        4 => pen.underline = true,
+        7 => pen.reverse = true,
+        9 => pen.strike = true,
+        22 => {
+            pen.bold = false
+            pen.dim = false
+        },
+        23 => pen.italic = false,
+        24 => pen.underline = false,
+        27 => pen.reverse = false,
+        29 => pen.strike = false,
+        39 => pen.fg = tui.Color {},
+        49 => pen.bg = tui.Color {},
+        c if c >= 30 && c <= 37 => pen.fg = tui.Color.ansi((c - 30).to_u8()),
+        c if c >= 40 && c <= 47 => pen.bg = tui.Color.ansi((c - 40).to_u8()),
+        c if c >= 90 && c <= 97 => pen.fg = tui.Color.ansi((c - 82).to_u8()),
+        c if c >= 100 && c <= 107 => pen.bg = tui.Color.ansi((c - 92).to_u8()),
+        _ => (),
+    }
+}
