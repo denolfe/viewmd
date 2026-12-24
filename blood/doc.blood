@@ -24,6 +24,31 @@ pub struct Doc {
     runs: Vec<Run>,
     line_starts: Vec<u64>,
     heading_rows: Vec<u64> = [],
+    /// Searchable text of each block, in document order (viewmd's Projection).
+    blocks: Vec<Block> = [],
+    /// viewmd counts a bottom margin after the last block in its scroll height.
+    end_margin: bool = false,
+    /// A frontmatter table leads the document. viewmd tracks it as the first heading.
+    front: bool = false,
+}
+
+/// One block's text as search sees it, before wrapping, and where each row shows it.
+/// The first `skip` bytes are decoration that no match may touch.
+pub struct Block {
+    text: str,
+    skip: u64 = 0,
+    spans: Vec<Span> = [],
+    /// Layout cursor: bytes of `text` already placed on rows.
+    pos: u64 = 0,
+}
+
+/// Row `row` shows bytes `[start, end)` of its block's text from column `col`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Span {
+    row: u64,
+    col: u64,
+    start: u64,
+    end: u64,
 }
 
 pub fn Doc.line_count(d: Doc) -> u64 {

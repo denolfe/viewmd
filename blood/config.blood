@@ -1,6 +1,7 @@
 namespace bviewmd
 
 /// Validated config. A 0 means the key is absent.
+@derive(Copy)
 pub struct Config {
     width: u64 = 0,
     max_lines: u64 = 0,

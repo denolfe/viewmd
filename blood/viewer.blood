@@ -2,6 +2,8 @@ namespace bviewmd
 
 /// Widest content column, matching viewmd's default `width`.
 pub const CONTENT_MAX: u64 = 100
+/// viewmd's fixed search bar width.
+priv const SEARCH_BAR_W: u64 = 28
 /// Columns right of the content: viewmd's 1-column gutter and its scrollbar.
 priv const VIEWER_OVERHEAD: u64 = 2
 /// Help key column, so descriptions line up.
@@ -50,6 +52,14 @@ pub struct Viewer {
     toc_lines_w: u64 = 0,
     /// Set by `e`: the run loop leaves the TUI, opens the editor, then reloads.
     edit: bool = false,
+    /// Search, as viewmd keeps it: the bar shows while `search_on`; Enter sets `committed`.
+    /// `marks` are the highlights of `matches`, sorted by row.
+    search_on: bool = false,
+    committed: bool = false,
+    pattern: str = "",
+    matches: Vec<Match> = [],
+    index: u64 = NO_MATCH,
+    marks: Vec<Mark> = [],
     /// Error shown in the status line until the next key.
     notice: str = "",
 }
@@ -80,17 +90,26 @@ pub fn Viewer.reload(mut s: Viewer, move src: str) {
 
 /// Last scroll row. A tail below the content lets the last heading reach the fold.
 pub fn Viewer.max_top(s: Viewer) -> u64 {
-    let reserve = if s.toc.is_empty() { 0 } else { offset_for(s.toc, s.toc.len() - 1, s.h1) }
-    let tail = if s.height > reserve + 1 { s.height - reserve - 1 } else { 0 }
-    let total = s.doc.line_count() + tail
+    let total = s.scroll_size()
     if total > s.height { total - s.height } else { 0 }
+}
+
+/// viewmd's scroll height: content, the last block's bottom margin, and a tail that lets the last
+/// heading scroll up to the overlay that would show above it.
+/// With no heading, the tail stops with the last row at the top, where viewmd scrolls it away.
+pub fn Viewer.scroll_size(s: Viewer) -> u64 {
+    let n = s.doc.line_count()
+    if s.toc.is_empty() { return n + (if s.height > 1 { s.height - 1 } else { 0 }) }
+    let reserve = offset_for(s.toc, s.toc.len() - 1, s.h1)
+    let tail = if s.height > reserve { s.height - reserve } else { 0 }
+    n + (if s.doc.end_margin { 1 } else { 0 }) + tail
 }
 
 /// Current heading and the overlay height it implies.
 pub fn Viewer.current(s: Viewer) -> (u64, u64) {
     if s.toc.is_empty() || s.doc.heading_rows.len() != s.toc.len() { return (NO_HEADING, 0) }
     if s.pinned != NO_HEADING { return (s.pinned, offset_for(s.toc, s.pinned, s.h1)) }
-    resolve_current(s.toc, s.doc.heading_rows, s.top, s.h1)
+    resolve_current(s.toc, s.doc.heading_rows, s.top, s.h1, s.doc.front)
 }
 
 /// Draws content, sticky rows and the scrollbar, the TOC sidebar on the right, the help panel
@@ -120,7 +139,10 @@ pub fn draw(mut s: Viewer, mut v: tui.View<u8>) {
                 draw_content(s, mut v, sticky, main_h, content_w + 1)
             }
             v.col(tui.Box { width: tui.Sizing.fixed(1), height: tui.Sizing.fill() }) { mut v =>
-                draw_scrollbar(mut v, s.doc.line_count(), s.height, s.top, s.max_top(), main_h)
+                // The thumb sizes by the real content: the scroll height less the tail.
+                let real = s.doc.line_count() + (if s.doc.end_margin { 1 } else { 0 })
+                let ticks = if real > s.height { track_ticks(s.matches, s.index, s.scroll_size(), main_h) } else { [] }
+                draw_scrollbar(mut v, real, s.height, s.top, s.max_top(), main_h, ticks)
             }
             if shown { draw_sidebar(mut s, mut v, cur, main_h) }
         }
@@ -135,12 +157,13 @@ pub fn on_key(mut s: Viewer, ev: terminal.Event) -> tui.Action {
     if kind == terminal.KEY_RELEASE { return .None }
     let had_notice = !s.notice.is_empty()
     s.notice = ""
-    let act = s.apply(map_key(code, mods, s.focus, s.help))
+    let act = if s.focus == .Search { s.type_key(code, mods) } else { s.apply(map_key(code, mods, s.focus, s.help, s.search_on)) }
     if had_notice && act is .None { .Redraw } else { act }
 }
 
 pub fn Viewer.apply(mut s: Viewer, act: Act) -> tui.Action {
-    let page = if s.height > 3 { s.height - 2 } else { 1 }
+    // viewmd pages by the terminal height (the viewer plus the status line) less 2.
+    let page = if s.height > 2 { s.height - 1 } else { 1 }
     let half = std.num.max(page / 2, 1)
     match act {
         .Quit => .Quit,
@@ -193,7 +216,105 @@ pub fn Viewer.apply(mut s: Viewer, act: Act) -> tui.Action {
             s.edit = true
             .Quit
         },
+        .StartSearch => {
+            s.search_on = true
+            s.committed = false
+            s.pattern = ""
+            s.refresh_search(NO_MATCH)
+            s.focus = .Search
+            .Redraw
+        },
+        .NextMatch => s.step_match(true),
+        .PrevMatch => s.step_match(false),
+        .ClearSearch => {
+            if !s.search_on { return .None }
+            s.clear_search()
+            .Redraw
+        },
     }
+}
+
+/// Keys while the search bar has focus: text edits the pattern and highlights live; Enter
+/// commits and jumps; Esc clears.
+pub fn Viewer.type_key(mut s: Viewer, code: u32, mods: u8) -> tui.Action {
+    if (mods & terminal.MOD_CTRL) != 0 {
+        return if code == 'c' { .Quit } else { .None }
+    }
+    if code == terminal.KEY_ESCAPE {
+        s.clear_search()
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        s.committed = true
+        s.focus = .Viewer
+        s.refresh_search(NO_MATCH)
+        s.jump_to_match()
+        return .Redraw
+    }
+    if code == terminal.KEY_BACKSPACE {
+        if s.pattern.is_empty() { return .None }
+        let at = s.pattern.len() - 1
+        while at > 0 && (s.pattern.byte(at) & 0xc0u8) == 0x80u8 { at -= 1 }
+        s.pattern = s.pattern[0..at].clone()
+    } else if code >= 0x20 && code != 0x7f && !(code >= 0xe000 && code <= 0xf8ff) && (mods & terminal.MOD_ALT) == 0 {
+        let b = std.bytes.Bytes.new()
+        let _ = b.push_scalar(code)
+        s.pattern.push(b.to_str() ?? "")
+    } else {
+        return .None
+    }
+    s.refresh_search(NO_MATCH)
+    .Redraw
+}
+
+/// Recomputes matches for the current layout. `keep` is the index to hold (clamped);
+/// `NO_MATCH` seeds it from the viewport, as viewmd does while typing.
+priv fn Viewer.refresh_search(mut s: Viewer, keep: u64) {
+    s.matches = find_matches(s.doc, s.pattern)
+    s.index = if s.matches.is_empty() {
+        NO_MATCH
+    } else if keep == NO_MATCH {
+        seed_index(s.matches, s.top)
+    } else {
+        std.num.min(keep, s.matches.len() - 1)
+    }
+    s.marks = match_marks(s.doc, s.matches, s.index)
+}
+
+priv fn Viewer.clear_search(mut s: Viewer) {
+    s.search_on = false
+    s.committed = false
+    s.pattern = ""
+    s.matches = []
+    s.marks = []
+    s.index = NO_MATCH
+    if s.focus == .Search { s.focus = .Viewer }
+}
+
+priv fn Viewer.step_match(mut s: Viewer, down: bool) -> tui.Action {
+    let n = s.matches.len()
+    if n == 0 { return .None }
+    s.index = if down { (s.index + 1) % n } else { (s.index + n - 1) % n }
+    s.marks = match_marks(s.doc, s.matches, s.index)
+    s.jump_to_match()
+    .Redraw
+}
+
+/// Less-style jump: the match row lands `JUMP_CONTEXT_ROWS` below the overlay that its
+/// nearest preceding heading would show.
+priv fn Viewer.jump_to_match(mut s: Viewer) {
+    if s.index == NO_MATCH { return }
+    let row = s.matches[s.index].row
+    let k = first_at_or_after(s.doc.heading_rows, row + 1)
+    let above = if k == 0 || s.toc.len() != s.doc.heading_rows.len() {
+        0
+    } else {
+        let h = k - 1
+        s.toc[h].depth + 1 + (if s.h1 { 0 } else { 1 })
+    }
+    let lift = above + JUMP_CONTEXT_ROWS
+    s.top = std.num.min(if row > lift { row - lift } else { 0 }, s.max_top())
+    s.pinned = NO_HEADING
 }
 
 /// Parks heading `i` just below its ancestor rows.
@@ -237,6 +358,7 @@ priv fn Viewer.relayout(mut s: Viewer, w: u64) {
     let old_row = if cur != NO_HEADING { s.doc.heading_rows[cur] } else { 0 }
     s.doc = layout(s.src, w)
     s.width = w
+    if s.search_on { s.refresh_search(s.index) }
     if cur == NO_HEADING || s.doc.heading_rows.len() != s.toc.len() { return }
     let row = s.doc.heading_rows[cur]
     s.top = if s.top >= old_row { row + (s.top - old_row) } else { row - std.num.min(row, old_row - s.top) }
@@ -258,8 +380,10 @@ priv fn Viewer.step_heading(mut s: Viewer, down: bool) -> tui.Action {
     let n = s.toc.len()
     if n == 0 { return .None }
     let (cur, _) = s.current()
+    // viewmd counts a frontmatter table as the stop before the first heading, at the top.
+    if !down && (cur == NO_HEADING || (cur == 0 && s.doc.front)) { return s.scroll_to(0) }
     let next = if cur == NO_HEADING {
-        if down { 0 } else { n - 1 }
+        0
     } else if down {
         std.num.min(cur + 1, n - 1)
     } else if cur > 0 {
@@ -283,27 +407,117 @@ priv fn Viewer.move_cursor(mut s: Viewer, down: bool) -> tui.Action {
 
 priv fn draw_content(s: Viewer, mut v: tui.View<u8>, sticky: Vec<u64>, rows: u64, sticky_w: u64) {
     let n = s.doc.line_count()
+    // The bar sits at the right of the top row, over whatever that row shows.
+    let bar_w = if s.search_on { std.num.min(SEARCH_BAR_W, sticky_w) } else { 0 }
     for r in 0..rows {
+        let bar = r == 0 && bar_w > 0
         if r < sticky.len() {
-            draw_sticky_row(s, mut v, sticky[r], sticky_w)
+            let bw = if bar { bar_w } else { 0 }
+            draw_sticky_row(s, mut v, sticky[r], sticky_w - bw, bw)
             continue
         }
         let i = s.top + r
-        if i >= n { return }
-        let (from, to) = s.doc.line_range(i)
+        if i >= n && !bar { return }
+        let runs: Vec<Run> = if i < n { s.row_runs(i) } else { [] }
         v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v =>
-            for k in from..to {
-                let run = s.doc.runs[k]
-                v.span(run.text, style_of(run.pen))
+            if !bar {
+                for run in runs { v.span(run.text, style_of(run.pen)) }
+                return
             }
+            let used = draw_runs_clipped(mut v, runs, sticky_w - bar_w)
+            v.span(" ".repeat(sticky_w - bar_w - used), tui.Style {})
+            draw_search_bar(s, mut v, bar_w, false)
         }
     }
+}
+
+/// Row `i` with search highlights painted over its runs.
+priv fn Viewer.row_runs(s: Viewer, i: u64) -> Vec<Run> {
+    let (from, to) = s.doc.line_range(i)
+    let out: Vec<Run> = []
+    let lo = first_mark(s.marks, i)
+    if lo >= s.marks.len() || s.marks[lo].row != i {
+        for k in from..to { out.push(s.doc.runs[k].clone()) }
+        return out
+    }
+    let col: u64 = 0
+    for k in from..to {
+        let run = s.doc.runs[k]
+        let at: u64 = 0
+        let piece_at: u64 = 0
+        let piece_pen = mark_pen(s.marks, lo, i, col, run.pen)
+        while at < run.text.len() {
+            let len = char_len(run.text.byte(at))
+            let pen = mark_pen(s.marks, lo, i, col, run.pen)
+            if pen != piece_pen {
+                out.push(Run { text: run.text[piece_at..at].clone(), pen: piece_pen })
+                piece_at = at
+                piece_pen = pen
+            }
+            col += cols(run.text[at..at + len].clone())
+            at += len
+        }
+        if at > piece_at { out.push(Run { text: run.text[piece_at..at].clone(), pen: piece_pen }) }
+    }
+    out
+}
+
+/// `base` under any mark of row `row` covering column `col` (marks from index `lo` on).
+priv fn mark_pen(marks: Vec<Mark>, lo: u64, row: u64, col: u64, base: Pen) -> Pen {
+    let k = lo
+    while k < marks.len() && marks[k].row == row {
+        let m = marks[k]
+        if col >= m.c0 && col < m.c1 {
+            return Pen { fg: RGB_MATCH_FG, bg: if m.current { RGB_MATCH_CURRENT_BG } else { RGB_MATCH_BG }, ..base }
+        }
+        k += 1
+    }
+    base
+}
+
+/// Index of the first mark on `row` or later.
+priv fn first_mark(marks: Vec<Mark>, row: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = marks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if marks[mid].row < row { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// viewmd's search bar: `/pattern` and a right-aligned `k of N` counter. It takes the overlay's
+/// background when it covers an overlay row, and turns red when the pattern matches nothing.
+priv fn draw_search_bar(s: Viewer, mut v: tui.View<u8>, w: u64, on_overlay: bool) {
+    let miss = !s.pattern.is_empty() && s.matches.is_empty()
+    let bg = if miss { tui.Color.hex(RGB_RED) } else if on_overlay { tui.Color.hex(RGB_STICKY_BG) } else { tui.Color.hex(RGB_BG) }
+    let fg = tui.Color.hex(RGB_FG)
+    let counter = if s.pattern.is_empty() { "" } else if s.matches.is_empty() { "0 of 0" } else { "${s.index + 1} of ${s.matches.len()}" }
+    let counter_at = if w > 1 + cols_of(counter) { w - 1 - cols_of(counter) } else { 0 }
+    let show_counter = !counter.is_empty() && 2 + cols_of(s.pattern) + 2 < counter_at
+    let typing = s.focus == .Search
+    let room = if w > 3 { w - 3 } else { 0 }
+    let (kept, kw) = fit(s.pattern.clone(), if typing && room > 0 { room - 1 } else { room })
+    v.span(" ", tui.Style { background: bg })
+    v.span("/", tui.Style { foreground: fg, background: bg, bold: true })
+    v.span(kept, tui.Style { foreground: fg, background: bg })
+    let used = 2 + kw
+    if typing && used < w {
+        v.span(" ", tui.Style { background: fg })
+        used += 1
+    }
+    if show_counter && used <= counter_at {
+        v.span(" ".repeat(counter_at - used), tui.Style { background: bg })
+        v.span(counter, tui.Style { foreground: if miss { fg } else { tui.Color.hex(RGB_MUTED) }, background: bg })
+        used = counter_at + cols_of(counter)
+    }
+    if used < w { v.span(" ".repeat(w - used), tui.Style { background: bg }) }
 }
 
 /// OpenTUI's slider in half cells, as viewmd patches it: the thumb is sized by the `real` content
 /// rows (the tail excluded) while the position spans the whole scroll `range`. The slider caps
 /// its viewport at `range`. Hidden when nothing scrolls.
-priv fn draw_scrollbar(mut v: tui.View<u8>, real: u64, viewport: u64, top: u64, range: u64, rows: u64) {
+priv fn draw_scrollbar(mut v: tui.View<u8>, real: u64, viewport: u64, top: u64, range: u64, rows: u64, ticks: Vec<(u64, u64, bool)>) {
     if range == 0 || rows == 0 { return }
     let track = 2 * rows
     let size = range + viewport
@@ -313,18 +527,30 @@ priv fn draw_scrollbar(mut v: tui.View<u8>, real: u64, viewport: u64, top: u64, 
     let start = (2 * std.num.min(top, range) * (track - len) + range) / (2 * range)
     let end = start + len
     let style = tui.Style { foreground: tui.Color.hex(RGB_SCROLL_THUMB), background: tui.Color.hex(RGB_SCROLL_TRACK) }
+    let t: u64 = 0
     for r in 0..rows {
         let upper = 2 * r >= start && 2 * r < end
         let lower = 2 * r + 1 >= start && 2 * r + 1 < end
+        while t < ticks.len() && ticks[t].0 < r { t += 1 }
+        if t < ticks.len() && ticks[t].0 == r {
+            // A tick takes the color of what it covers, thumb or track.
+            let (_, count, current) = ticks[t]
+            let fg = tui.Color.hex(if current { RGB_MATCH_CURRENT_BG } else { RGB_MATCH_BG })
+            let bg = tui.Color.hex(if upper || lower { RGB_SCROLL_THUMB } else { RGB_SCROLL_TRACK })
+            v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v => v.span(if count > 1 { "═" } else { "─" }, tui.Style { foreground: fg, background: bg }) }
+            continue
+        }
         let glyph = if upper && lower { "█" } else if upper { "▀" } else if lower { "▄" } else { " " }
         v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v => v.span(glyph, style) }
     }
 }
 
 /// One overlay row: an H1 (or the file label) as a pill, deeper ancestors as `## text`.
-priv fn draw_sticky_row(s: Viewer, mut v: tui.View<u8>, id: u64, w: u64) {
+priv fn draw_sticky_row(s: Viewer, mut v: tui.View<u8>, id: u64, w: u64, bar_w: u64) {
     let bg = tui.Color.hex(RGB_STICKY_BG)
-    let avail = if w > 4 { w - 4 } else { 0 }
+    // Under the search bar the row runs to the bar; elsewhere it keeps its right padding.
+    let pad_r: u64 = if bar_w > 0 { 0 } else { 2 }
+    let avail = if w > 2 + pad_r { w - 2 - pad_r } else { 0 }
     let is_pill = id == NO_HEADING || s.toc[id].level == 1
     let parts: Vec<Run> = if id == NO_HEADING { [Run { text: s.label.clone(), pen: Pen {} }] } else { s.toc[id].parts.clone() }
     v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v =>
@@ -336,6 +562,7 @@ priv fn draw_sticky_row(s: Viewer, mut v: tui.View<u8>, id: u64, w: u64) {
         if is_pill { row.push(Run { text: " ", pen: base }) }
         let used = draw_runs_clipped(mut v, row, avail)
         v.span(" ".repeat(w - std.num.min(w, used + 2)), tui.Style { background: bg })
+        if bar_w > 0 { draw_search_bar(s, mut v, bar_w, true) }
     }
 }
 
@@ -359,7 +586,7 @@ priv fn draw_sidebar(mut s: Viewer, mut v: tui.View<u8>, cur: u64, main_h: u64) 
     if overflow {
         v.col(tui.Box { width: tui.Sizing.fixed(1), height: tui.Sizing.fill() }) { mut v =>
             let total = s.toc_lines.len()
-            draw_scrollbar(mut v, total, rows, s.toc_top, total - rows, main_h)
+            draw_scrollbar(mut v, total, rows, s.toc_top, total - rows, main_h, [])
         }
     }
 }

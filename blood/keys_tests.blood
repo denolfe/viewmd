@@ -21,7 +21,10 @@ test "viewer keys match the help panel" {
     assert map_key('n', terminal.MOD_SHIFT, .Viewer, false) == .PrevHeading
     assert vk(terminal.KEY_TAB) == .FocusSidebar
     assert vk('t') == .ToggleToc
-    assert vk(terminal.KEY_ESCAPE) == .Noop
+    assert vk(terminal.KEY_ESCAPE) == .ClearSearch
+    assert vk('/') == .StartSearch
+    assert map_key('n', 0, .Viewer, false, true) == .NextMatch
+    assert map_key('N', 0, .Viewer, false, true) == .PrevMatch
 }
 
 test "sidebar keys move the cursor, toggle, and jump" {

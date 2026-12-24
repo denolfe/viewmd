@@ -12,17 +12,19 @@ priv const LIST_INSET: str = "  "
 priv const DETAILS_INSET: str = "    "
 priv const TASK_DONE: str = "[✓] "
 priv const TASK_OPEN: str = "[ ] "
+priv const NBSP: str = "\u{a0}"
 
 /// Lays out GFM `src` into styled rows for a content column `width` wide.
 pub fn layout(src: str, width: u64) -> Doc {
     let b = Builder { width: std.num.max(width, 20) }
     let fm = split_frontmatter(src)
     let body = if fm.body > 0 { src[fm.body..src.len()].clone() } else { src.clone() }
-    if fm.body > 0 { lay_frontmatter(mut b, parse_frontmatter(fm.inner)) }
+    let front: Vec<FrontRow> = if fm.body > 0 { parse_frontmatter(fm.inner) } else { [] }
+    lay_frontmatter(mut b, front)
     // viewmd renders a leading blank line as one blank row.
     if body.starts_with("\n") || body.starts_with("\r\n") { b.blank_row() }
     md.parse_events(body, .Gfm) { batch, mut sc => lay_batch(mut b, batch, mut sc) }
-    Doc { runs: move b.runs, line_starts: move b.line_starts, heading_rows: move b.heading_rows }
+    Doc { runs: move b.runs, line_starts: move b.line_starts, heading_rows: move b.heading_rows, blocks: move b.blocks, end_margin: b.end_margin, front: !front.is_empty() }
 }
 
 /// Frontmatter as a two-column key/value table, as wide as the content column.
@@ -81,6 +83,9 @@ priv struct Builder {
     lead: str = "",
     cont: str = "",
     has_lead: bool = false,
+    /// Marker of the list item whose first row is pending; search sees it as the start of the
+    /// item's first paragraph, as viewmd does.
+    item_marker: str = "",
     right: u64 = 0,
     tight: bool = false,
     first: bool = true,
@@ -93,6 +98,10 @@ priv struct Builder {
     details: Vec<i64> = [],
     /// The last block was a paragraph of one image: viewmd adds its bottom margin to the gap.
     image_gap: bool = false,
+    blocks: Vec<Block> = [],
+    /// The last block has a bottom margin in viewmd (headings, tables, images, HTML), which its
+    /// scroll height counts.
+    end_margin: bool = false,
     syntax_spans: Vec<syntax.Span> = [],
     heading_rows: Vec<u64> = [],
 }
@@ -131,6 +140,7 @@ priv fn lay_event(mut b: Builder, ev: md.Block, batch: md.Batch, mut sc: md.Inli
     } else {
         b.gap()
     }
+    b.end_margin = false
     let bare = b.bare_next || b.quote_para
     b.bare_next = false
     match ev {
@@ -159,12 +169,16 @@ priv fn lay_event(mut b: Builder, ev: md.Block, batch: md.Batch, mut sc: md.Inli
             }
             if !b.has_lead { b.lead = b.cont.clone() }
             b.lead.push(marker)
+            b.item_marker = marker.clone()
             b.cont.push(" ".repeat(cols(marker)))
             b.has_lead = true
             b.bare_next = true
             b.quote_para = false
         },
-        .Heading { level, text } => lay_heading(mut b, level, text.slice(batch.text), mut sc),
+        .Heading { level, text } => {
+            lay_heading(mut b, level, text.slice(batch.text), mut sc)
+            b.end_margin = true
+        },
         .Para { text, .. } => {
             let base = if b.quote_para { Pen { fg: RGB_MUTED, italic: true } } else { Pen {} }
             let segs = inline_runs(mut sc, text.slice(batch.text), base, false)
@@ -172,6 +186,7 @@ priv fn lay_event(mut b: Builder, ev: md.Block, batch: md.Batch, mut sc: md.Inli
             let lone = is_lone_image(segs)
             b.wrap(segs, pad, pad)
             b.image_gap = lone
+            b.end_margin = lone
         },
         .Rule => {
             b.start_row(0)
@@ -179,7 +194,10 @@ priv fn lay_event(mut b: Builder, ev: md.Block, batch: md.Batch, mut sc: md.Inli
             b.end_row()
         },
         .Code { info, text } => lay_code(mut b, bytes_str(info.slice(batch.text)), bytes_str(text.slice(batch.text))),
-        .Table { text, layout } => lay_table(mut b, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, mut sc),
+        .Table { text, layout } => {
+            lay_table(mut b, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, mut sc)
+            b.end_margin = true
+        },
         _ => (),
     }
 }
@@ -192,6 +210,7 @@ priv fn lay_raw(mut b: Builder, html: str, mut sc: md.Inlines) {
         .Closed => {
             for _ in 0..closed { b.pop_frame() }
             b.first = false
+            b.end_margin = true
         },
         .Open => {
             b.gap()
@@ -199,7 +218,8 @@ priv fn lay_raw(mut b: Builder, html: str, mut sc: md.Inlines) {
             summary.push_str(details_summary(html))
             let segs: Vec<Run> = [Run { text: "▾ ", pen: Pen { fg: RGB_MUTED } }]
             for r in inline_runs(mut sc, summary.view_of(), Pen { fg: RGB_MUTED }, false) { segs.push(r.clone()) }
-            b.wrap(segs, PAD, PAD)
+            // The marker is decoration: `"▾ "` is 4 bytes no match may touch.
+            b.wrap_block(segs, PAD, PAD, 4)
             b.push_frame()
             b.cont.push(DETAILS_INSET)
             b.right += PAD
@@ -211,12 +231,14 @@ priv fn lay_raw(mut b: Builder, html: str, mut sc: md.Inlines) {
             let img = HSeg { kind: .Image, alt: low_alt, src: get_attr(html, "src", true) }
             b.gap()
             b.wrap(hseg_runs([img], Pen { fg: RGB_MUTED }, false), PAD, PAD)
+            b.end_margin = true
         },
         .Html => {
             let segs = html_segments(html)
             if segs.is_empty() { return }
             b.gap()
             b.wrap(hseg_runs(segs, Pen { fg: RGB_MUTED }, false), PAD, PAD)
+            b.end_margin = true
         },
     }
 }
@@ -264,12 +286,17 @@ priv fn lay_heading(mut b: Builder, level: u64, text: [u8], mut sc: md.Inlines) 
     b.blank_row()
     b.heading_rows.push(b.line_starts.len() - 1)
     let pen = Pen { fg: RGB_H1_FG, bg: RGB_H1_BG, bold: true }
-    // The pill's padding spaces sit on every wrapped row, outside the wrap.
-    for line in wrap_runs(inline_runs(mut sc, text, pen, false), b.avail(PAD + 1, PAD + 1)) {
+    let segs = inline_runs(mut sc, text, pen, false)
+    let k = b.open_block(" ${runs_text(segs)} ", 0)
+    // viewmd wraps the pill text and its padding as one string: the lead pad opens the first row
+    // only. A no-break space holds each pad to its neighbor word through the wrap.
+    let padded: Vec<Run> = [Run { text: NBSP, pen }]
+    for r in segs { padded.push(r.clone()) }
+    padded.push(Run { text: NBSP, pen })
+    for line in wrap_runs(padded, b.avail(PAD, PAD), true, true, true) {
         b.start_row(PAD)
-        b.push(" ", pen)
-        for r in line { b.push(r.text.clone(), r.pen) }
-        b.push(" ", pen)
+        b.place(k, runs_text(line).replace(NBSP, " "))
+        for r in line { b.push(r.text.replace(NBSP, " "), r.pen) }
         b.end_row()
     }
 }
@@ -302,11 +329,13 @@ priv fn lay_code(mut b: Builder, info: str, text: str) {
     b.code_pad_row(fill, border)
 
     let lexer = syntax.start(lexer_lang)
+    let k = b.open_block(text.replace("\t", "  "), 0)
     for line in lines {
         let runs = b.highlight(mut lexer, line)
         for row in char_wrap(runs, inner) {
             b.start_row(PAD)
             b.push("│  ", border)
+            b.place(k, runs_text(row))
             let used: u64 = 0
             for r in row {
                 used += cols(r.text)
@@ -359,6 +388,8 @@ priv fn lay_table(mut b: Builder, tt: [u8], heads: [md.TableColumn], body_at: u6
     }
 
     let border = Pen { fg: RGB_BORDER }
+    let first_cell = b.blocks.len()
+    for cell in cells { let _ = b.open_block(runs_text(cell), 0) }
     b.table_rule(colw, "┌", "┬", "┐", border)
     for r in 0..rows {
         if r > 1 && any_wraps { b.table_rule(colw, "├", "┼", "┤", border) }
@@ -371,7 +402,7 @@ priv fn lay_table(mut b: Builder, tt: [u8], heads: [md.TableColumn], body_at: u6
                 let lines = wrapped[r * ncols + c]
                 let line: Vec<Run> = if li < lines.len() { lines[li].clone() } else { [] }
                 b.push(" ", Pen {})
-                b.push_cell(line, colw[c], heads[c].align)
+                b.push_cell(line, colw[c], heads[c].align, first_cell + r * ncols + c)
                 b.push(" │", border)
             }
             b.end_row()
@@ -513,6 +544,7 @@ priv fn Builder.pop_frame(mut b: Builder) {
 priv fn Builder.start_row(mut b: Builder, inset: u64) {
     let prefix = if b.has_lead { b.lead.clone() } else { b.cont.clone() }
     b.has_lead = false
+    b.item_marker = ""
     b.push_prefix(prefix)
     b.push(" ".repeat(inset), Pen {})
 }
@@ -576,11 +608,46 @@ priv fn Builder.push(mut b: Builder, move text: str, pen: Pen) {
 
 /// Word-wraps `segs` between insets `left` and `right`.
 priv fn Builder.wrap(mut b: Builder, segs: Vec<Run>, left: u64, right: u64) {
-    for line in wrap_runs(segs, b.avail(left, right), true, right + b.right > 0) {
+    b.wrap_block(segs, left, right, 0)
+}
+
+/// Wraps `segs` as one search block whose first `skip` bytes are decoration.
+priv fn Builder.wrap_block(mut b: Builder, segs: Vec<Run>, left: u64, right: u64, skip: u64) {
+    let marker = if b.has_lead { b.item_marker.clone() } else { "" }
+    let k = b.open_block("${marker}${runs_text(segs)}", skip)
+    for line in wrap_runs(segs, b.avail(left, right), true, right > 0 || b.quote_para) {
+        let lead = b.has_lead
         b.start_row(left)
+        if lead && !marker.is_empty() {
+            let row = b.line_starts.len() - 1
+            let at = b.row_cols(row) - left - cols(marker)
+            b.blocks[k].spans.push(Span { row, col: at, start: 0, end: marker.len() })
+            b.blocks[k].pos = marker.len()
+        }
+        b.place(k, runs_text(line))
         for r in line { b.push(r.text.clone(), r.pen) }
         b.end_row()
     }
+}
+
+/// Starts search block `text`; the rows placed next show it in order.
+priv fn Builder.open_block(mut b: Builder, move text: str, skip: u64) -> u64 {
+    b.blocks.push(Block { text, skip })
+    b.blocks.len() - 1
+}
+
+/// Notes that the current row shows `shown`, the next stretch of block `k`, from the column the
+/// row has reached. Whitespace the wrap dropped between rows is skipped.
+priv fn Builder.place(mut b: Builder, k: u64, shown: str) {
+    if shown.is_empty() { return }
+    let row = b.line_starts.len() - 1
+    let col = b.row_cols(row)
+    let p = b.blocks[k].pos
+    let n = b.blocks[k].text.len()
+    while p < n && !has_at(b.blocks[k].text, p, shown) && is_space_char(b.blocks[k].text.byte(p)) { p += 1 }
+    if !has_at(b.blocks[k].text, p, shown) { return }
+    b.blocks[k].spans.push(Span { row, col, start: p, end: p + shown.len() })
+    b.blocks[k].pos = p + shown.len()
 }
 
 priv fn Builder.code_pad_row(mut b: Builder, fill: u64, border: Pen) {
@@ -601,7 +668,7 @@ priv fn Builder.highlight(mut b: Builder, mut lexer: syntax.Lexer, line: str) ->
 }
 
 /// One table cell line, padded to `w` and placed by the column alignment.
-priv fn Builder.push_cell(mut b: Builder, line: Vec<Run>, w: u64, align: md.Align) {
+priv fn Builder.push_cell(mut b: Builder, line: Vec<Run>, w: u64, align: md.Align, block: u64) {
     let content = runs_cols(line)
     let pad = if content < w { w - content } else { 0 }
     let left = match align {
@@ -610,7 +677,11 @@ priv fn Builder.push_cell(mut b: Builder, line: Vec<Run>, w: u64, align: md.Alig
         _ => 0,
     }
     b.push(" ".repeat(left), Pen {})
-    for r in line { b.push(r.text.clone(), r.pen) }
+    // Run by run: the caps a split pill gets on each row are not in the cell text, so they map to nothing.
+    for r in line {
+        b.place(block, r.text)
+        b.push(r.text.clone(), r.pen)
+    }
     b.push(" ".repeat(pad - left), Pen {})
 }
 
@@ -628,14 +699,18 @@ priv fn Builder.table_rule(mut b: Builder, colw: Vec<u64>, left: str, mid: str, 
 
 /// Greedy word wrap state. Spaces wait in `gap` until the next word fits on the same row, so
 /// wrapped rows carry no trailing blank; a word wider than a row splits by character.
-/// The flags follow OpenTUI's text wrap, which viewmd's prose uses: `hyphens` lets a row break
-/// after `-` or `/`; `trailing` makes a word followed by a space need room for that space too,
-/// which OpenTUI does in a box with right padding (paragraphs, headings, quotes; not list
-/// items). viewmd's table cells wrap with neither.
+/// The flags follow OpenTUI's text wrap, which viewmd's prose uses. `hyphens` lets a row break
+/// after a break character (`is_break_char`), inside a word too. `trailing` makes a word followed
+/// by a space need room for that space, as OpenTUI does in a box with right padding (paragraphs,
+/// headings, quotes; not list items); a word ending in a break character may fill the row, and
+/// its space then opens the next one (`carry`). viewmd's table cells wrap with neither flag, by
+/// their own rules (`glue_pill`).
 priv struct Wrapper {
     avail: u64,
     hyphens: bool,
     trailing: bool,
+    keep_tail: bool,
+    carry: bool = false,
     rows: Vec<Vec<Run>> = [[]],
     col: u64 = 0,
     gap: Vec<Run> = [],
@@ -645,16 +720,11 @@ priv struct Wrapper {
 }
 
 /// Word-wraps runs into rows at most `avail` columns wide. A `"\n"` in a run ends the row.
-priv fn wrap_runs(segs: Vec<Run>, avail: u64, hyphens: bool = true, trailing: bool = true) -> Vec<Vec<Run>> {
-    let w = Wrapper { avail: std.num.max(avail, 1), hyphens, trailing }
+/// `keep_tail` leaves the space a row broke at on the end of that row, for rows with a background.
+priv fn wrap_runs(segs: Vec<Run>, avail: u64, hyphens: bool = true, trailing: bool = true, keep_tail: bool = false) -> Vec<Vec<Run>> {
+    let w = Wrapper { avail: std.num.max(avail, 1), hyphens, trailing, keep_tail }
     for seg in segs {
-        // Inline code and key caps never break inside; a row may break just before one.
-        if seg.pen.bg == RGB_CODESPAN_BG || seg.pen.bg == RGB_KBD_BG {
-            w.word_w += cols(seg.text)
-            w.word.push(Run { text: seg.text.clone(), pen: seg.pen })
-            continue
-        }
-        if seg.text == PILL_LEFT && (seg.pen.fg == RGB_CODESPAN_BG || seg.pen.fg == RGB_KBD_BG) { w.place_word(false) }
+        if !hyphens && glue_pill(mut w, seg) { continue }
         let s = seg.text
         let i: u64 = 0
         while i < s.len() {
@@ -673,7 +743,7 @@ priv fn wrap_runs(segs: Vec<Run>, avail: u64, hyphens: bool = true, trailing: bo
             let is_break = false
             while j < s.len() && s.byte(j) != '\n' && (s.byte(j) == ' ') == is_space {
                 j += 1
-                if hyphens && !is_space && (s.byte(j - 1) == '-' || s.byte(j - 1) == '/') && j < s.len() && s.byte(j) != ' ' && s.byte(j) != '\n' {
+                if hyphens && !is_space && is_break_char(s.byte(j - 1)) && j < s.len() && s.byte(j) != ' ' && s.byte(j) != '\n' {
                     is_break = true
                     break
                 }
@@ -698,16 +768,25 @@ priv fn wrap_runs(segs: Vec<Run>, avail: u64, hyphens: bool = true, trailing: bo
 priv fn Wrapper.place_word(mut w: Wrapper, before_space: bool) {
     if w.word.is_empty() { return }
     let row = w.rows.len() - 1
-    let room: u64 = if before_space && w.trailing { 1 } else { 0 }
+    let last = w.word[w.word.len() - 1].text
+    let ends_break = w.hyphens && !last.is_empty() && is_break_char(last.byte(last.len() - 1))
+    let room: u64 = if before_space && w.trailing && !ends_break { 1 } else { 0 }
     if w.col > 0 && w.col + w.gap_w + w.word_w + room > w.avail {
         w.rows.push([])
         w.col = 0
+        if w.carry {
+            for g in w.gap { push_run(mut w.rows[row + 1], g.text.clone(), g.pen) }
+            w.col = w.gap_w
+        } else if w.keep_tail {
+            for g in w.gap { push_run(mut w.rows[row], g.text.clone(), g.pen) }
+        }
     } else if w.col > 0 {
         for g in w.gap { push_run(mut w.rows[row], g.text.clone(), g.pen) }
         w.col += w.gap_w
     }
     w.gap.clear()
     w.gap_w = 0
+    let alone = w.col == 0 || w.word_w > w.avail
     for r in w.word {
         if w.word_w > w.avail {
             split_chars(mut w.rows, mut w.col, r.text, r.pen, w.avail)
@@ -716,6 +795,8 @@ priv fn Wrapper.place_word(mut w: Wrapper, before_space: bool) {
         }
     }
     if w.word_w <= w.avail { w.col += w.word_w }
+    // A full row with no break point before its end breaks at the edge, so the space opens the next.
+    w.carry = before_space && w.trailing && (ends_break || alone) && w.col >= w.avail
     w.word.clear()
     w.word_w = 0
 }
@@ -832,4 +913,88 @@ priv fn is_lone_image(segs: Vec<Run>) -> bool {
         if k > 0 && segs[k].text == "[Image: " { return false }
     }
     true
+}
+
+priv fn runs_text(runs: Vec<Run>) -> str {
+    let s = ""
+    for r in runs { s.push(r.text) }
+    s
+}
+
+/// OpenTUI's word-break characters: a row may end right after one.
+priv fn is_break_char(c: u8) -> bool {
+    c == '-' || c == '/' || c == '\\' || c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?'
+        || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}'
+}
+
+/// viewmd's table cells keep inline code and key caps whole: a row may break just before or after
+/// one. True when `seg` was taken into the current word.
+priv fn glue_pill(mut w: Wrapper, seg: Run) -> bool {
+    if seg.pen.bg == RGB_CODESPAN_BG || seg.pen.bg == RGB_KBD_BG {
+        w.word_w += cols(seg.text)
+        w.word.push(Run { text: seg.text.clone(), pen: seg.pen })
+        return true
+    }
+    if seg.pen.fg != RGB_CODESPAN_BG && seg.pen.fg != RGB_KBD_BG { return false }
+    if seg.text == PILL_LEFT {
+        w.place_word(false)
+        w.word_w += 1
+        w.word.push(Run { text: PILL_LEFT, pen: seg.pen })
+        return true
+    }
+    if seg.text != PILL_RIGHT || w.word.is_empty() || w.word[0].text != PILL_LEFT { return false }
+    w.word_w += 1
+    w.word.push(Run { text: PILL_RIGHT, pen: seg.pen })
+    if w.word_w <= w.avail || w.avail < 3 {
+        w.place_word(false)
+    } else {
+        split_pill(mut w)
+    }
+    true
+}
+
+/// A pill wider than the cell goes on in row-wide pieces, each with its own caps.
+priv fn split_pill(mut w: Wrapper) {
+    let n = w.word.len()
+    let left = w.word[0].clone()
+    let right = w.word[n - 1].clone()
+    let inner: Vec<Run> = []
+    for k in 1..n - 1 { inner.push(w.word[k].clone()) }
+    w.word.clear()
+    w.word_w = 0
+    let room = w.avail - 2
+    let chunk: Vec<Run> = []
+    let chunk_w: u64 = 0
+    for r in inner {
+        let i: u64 = 0
+        while i < r.text.len() {
+            let len = char_len(r.text.byte(i))
+            let ch = r.text[i..i + len].clone()
+            let cw = cols(ch)
+            if chunk_w + cw > room && chunk_w > 0 {
+                place_pill_piece(mut w, left, chunk, chunk_w, right)
+                chunk.clear()
+                chunk_w = 0
+            }
+            push_run(mut chunk, ch, r.pen)
+            chunk_w += cw
+            i += len
+        }
+    }
+    if chunk_w > 0 { place_pill_piece(mut w, left, chunk, chunk_w, right) }
+}
+
+priv fn place_pill_piece(mut w: Wrapper, left: Run, chunk: Vec<Run>, chunk_w: u64, right: Run) {
+    w.word.push(left.clone())
+    for c in chunk { w.word.push(c.clone()) }
+    w.word.push(right.clone())
+    w.word_w = chunk_w + 2
+    w.place_word(false)
+}
+
+/// Columns already on row `row`, the open one.
+priv fn Builder.row_cols(b: Builder, row: u64) -> u64 {
+    let col: u64 = 0
+    for i in b.line_starts[row]..b.runs.len() { col += cols(b.runs[i].text) }
+    col
 }

@@ -31,6 +31,12 @@ test "current heading is the last one at the fold, with its ancestor rows" {
     // Install (row 10) holds 1 overlay row; Linux (row 20) is current once top + 1 + slack reaches it.
     assert resolve_current(toc, rows, 17, true) == (1, 1)
     assert resolve_current(toc, rows, 18, true) == (2, 2)
+    // A frontmatter table above the first heading leaves no heading current until one reaches the fold.
+    let late: Vec<u64> = [12, 20, 30, 40]
+    assert resolve_current(toc, late, 0, true) == (0, 0)
+    assert resolve_current(toc, late, 0, true, true) == (NO_HEADING, 0)
+    assert resolve_current(toc, late, 10, true, true) == (NO_HEADING, 0)
+    assert resolve_current(toc, late, 11, true, true) == (0, 0)
     // Title and Install are above the viewport; Linux itself is still in view.
     assert sticky_rows(toc, rows, 2, 18, 2, 9, true) == [0, 1]
     // Once Linux scrolls off, it joins the stack.

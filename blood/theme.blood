@@ -20,6 +20,8 @@ pub const RGB_NAV_LINK: u32 = 0x23d18bu32
 pub const RGB_QUOTE_PIPE: u32 = 0xd4d4d4u32
 pub const RGB_BORDER: u32 = 0x666666u32
 pub const RGB_STICKY_BG: u32 = 0x2d2d2du32
+/// viewmd's theme background, which the search bar fills when no overlay is under it.
+pub const RGB_BG: u32 = 0x1e1e1eu32
 pub const RGB_TOC_FOCUS_BG: u32 = 0x264f78u32
 pub const RGB_SCROLL_THUMB: u32 = 0x585858u32
 pub const RGB_SCROLL_TRACK: u32 = 0x252527u32

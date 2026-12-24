@@ -5,6 +5,8 @@ namespace bviewmd
 pub enum Focus {
     Viewer,
     Sidebar,
+    /// Typing a search pattern; `Viewer.type_key` takes the keys.
+    Search,
 }
 
 /// What a key asks for. `map_key` is pure; `Viewer.apply` holds the effects.
@@ -27,6 +29,10 @@ pub enum Act {
     ToggleToc,
     ToggleHelp,
     OpenEditor,
+    StartSearch,
+    NextMatch,
+    PrevMatch,
+    ClearSearch,
     Noop,
 }
 
@@ -38,7 +44,7 @@ pub struct Hint {
 }
 
 /// Help groups in display order.
-pub const HINT_GROUPS: [str; 3] = ["General", "Navigation", "TOC & Sidebar"]
+pub const HINT_GROUPS: [str; 4] = ["General", "Navigation", "Search", "TOC & Sidebar"]
 
 /// Shortcuts the help panel lists. `keys_tests.blood` checks that each still maps as described.
 pub fn hints() -> Vec<Hint> {
@@ -51,6 +57,9 @@ pub fn hints() -> Vec<Hint> {
         Hint { keys: "Space / b", desc: "Page down / up", group: "Navigation" },
         Hint { keys: "g / G", desc: "Top / bottom", group: "Navigation" },
         Hint { keys: "n / N", desc: "Next / prev heading", group: "Navigation" },
+        Hint { keys: "/", desc: "Search", group: "Search" },
+        Hint { keys: "n / N", desc: "Next / prev match", group: "Search" },
+        Hint { keys: "Esc", desc: "Clear search", group: "Search" },
         Hint { keys: "Tab", desc: "Focus sidebar", group: "TOC & Sidebar" },
         Hint { keys: "t", desc: "Show / hide sidebar", group: "TOC & Sidebar" },
         Hint { keys: "Space", desc: "Expand / collapse", group: "TOC & Sidebar" },
@@ -58,11 +67,11 @@ pub fn hints() -> Vec<Hint> {
     ]
 }
 
-pub fn map_key(code: u32, mods: u8, focus: Focus, help_open: bool) -> Act {
+priv fn map_key(code: u32, mods: u8, focus: Focus, help_open: bool, search_on: bool = false) -> Act {
     if code == 'c' && (mods & terminal.MOD_CTRL) != 0 { return .Quit }
     if help_open { return map_help(code) }
     let shift = (mods & terminal.MOD_SHIFT) != 0
-    if focus == .Sidebar { map_sidebar(code) } else { map_viewer(code, shift) }
+    if focus == .Sidebar { map_sidebar(code) } else { map_viewer(code, shift, search_on) }
 }
 
 /// The help panel is modal: only its close keys and quit act.
@@ -72,7 +81,7 @@ priv fn map_help(code: u32) -> Act {
     .Noop
 }
 
-priv fn map_viewer(code: u32, shift: bool) -> Act {
+priv fn map_viewer(code: u32, shift: bool, search_on: bool) -> Act {
     if code == 'q' { return .Quit }
     if code == 'j' || code == terminal.KEY_DOWN { return .Line { down: true } }
     if code == 'k' || code == terminal.KEY_UP { return .Line { down: false } }
@@ -82,8 +91,10 @@ priv fn map_viewer(code: u32, shift: bool) -> Act {
     if code == 'u' { return .Half { down: false } }
     if code == 'G' || (code == 'g' && shift) || code == terminal.KEY_END { return .Bottom }
     if code == 'g' || code == terminal.KEY_HOME { return .Top }
-    if code == 'N' || (code == 'n' && shift) { return .PrevHeading }
-    if code == 'n' { return .NextHeading }
+    if code == 'N' || (code == 'n' && shift) { return if search_on { .PrevMatch } else { .PrevHeading } }
+    if code == 'n' { return if search_on { .NextMatch } else { .NextHeading } }
+    if code == '/' { return .StartSearch }
+    if code == terminal.KEY_ESCAPE { return .ClearSearch }
     if code == terminal.KEY_TAB { return .FocusSidebar }
     if code == 't' { return .ToggleToc }
     if code == '?' { return .ToggleHelp }

@@ -1,0 +1,110 @@
+namespace bviewmd
+
+/// Rows a jumped-to match keeps above it, below the overlay (less's `-j`), as viewmd does.
+pub const JUMP_CONTEXT_ROWS: u64 = 5
+pub const NO_MATCH: u64 = 0xffffffffffffffff
+
+/// One hit: bytes `[start, start + len)` of block `block`, first shown on `row`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Match {
+    block: u64,
+    start: u64,
+    len: u64,
+    row: u64,
+}
+
+/// A highlight over columns `[c0, c1)` of `row`; `current` is the active match.
+@derive(Copy, std.Eq, std.Show)
+pub struct Mark {
+    row: u64,
+    c0: u64,
+    c1: u64,
+    current: bool,
+}
+
+/// Case-insensitive (ASCII) literal hits in every block, in document order. Hits that touch
+/// a block's decoration or fall in text no row shows are dropped.
+pub fn find_matches(d: Doc, pattern: str) -> Vec<Match> {
+    let out: Vec<Match> = []
+    if pattern.is_empty() { return out }
+    let needle = ascii_lower(pattern)
+    for k in 0..d.blocks.len() {
+        let blk = d.blocks[k]
+        if blk.text.len() < needle.len() { continue }
+        let hay = ascii_lower(blk.text)
+        let at = blk.skip
+        while at + needle.len() <= hay.len() {
+            if !has_at(hay, at, needle) {
+                at += 1
+                continue
+            }
+            let row = row_of(blk, at)
+            if row != NO_MATCH { out.push(Match { block: k, start: at, len: needle.len(), row }) }
+            at += needle.len()
+        }
+    }
+    out
+}
+
+/// Highlights for every match, sorted by row; match `index` is the current one.
+pub fn match_marks(d: Doc, matches: Vec<Match>, index: u64) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for i in 0..matches.len() {
+        let m = matches[i]
+        let blk = d.blocks[m.block]
+        let end = m.start + m.len
+        for sp in blk.spans {
+            if sp.end <= m.start || sp.start >= end { continue }
+            let a = std.num.max(sp.start, m.start)
+            let z = std.num.min(sp.end, end)
+            let c0 = sp.col + cols(blk.text[sp.start..a].clone())
+            out.push(Mark { row: sp.row, c0, c1: c0 + cols(blk.text[a..z].clone()), current: i == index })
+        }
+    }
+    sort_marks(mut out)
+    out
+}
+
+/// First match at or below row `top`, wrapping to the first, as less seeds a search.
+pub fn seed_index(matches: Vec<Match>, top: u64) -> u64 {
+    if matches.is_empty() { return NO_MATCH }
+    for i in 0..matches.len() { if matches[i].row >= top { return i } }
+    0
+}
+
+/// Scrollbar track rows that carry a match tick: `(row, count, has_current)`, by row. A document
+/// row maps to `round(y / scroll_size * rows)`, OpenTUI's thumb scale.
+pub fn track_ticks(matches: Vec<Match>, index: u64, scroll_size: u64, rows: u64) -> Vec<(u64, u64, bool)> {
+    let out: Vec<(u64, u64, bool)> = []
+    if rows == 0 || scroll_size == 0 { return out }
+    for i in 0..matches.len() {
+        let raw = (2 * matches[i].row * rows + scroll_size) / (2 * scroll_size)
+        let row = std.num.min(raw, rows - 1)
+        let n = out.len()
+        if n > 0 && out[n - 1].0 == row {
+            out[n - 1] = (row, out[n - 1].1 + 1, out[n - 1].2 || i == index)
+        } else {
+            out.push((row, 1, i == index))
+        }
+    }
+    out
+}
+
+/// Row of the first byte at or after `at` that a row shows, else `NO_MATCH`.
+priv fn row_of(blk: Block, at: u64) -> u64 {
+    for sp in blk.spans { if at < sp.end { return sp.row } }
+    NO_MATCH
+}
+
+/// Insertion sort by row then column; marks arrive nearly sorted.
+priv fn sort_marks(mut marks: Vec<Mark>) {
+    for i in 1..marks.len() {
+        let j = i
+        while j > 0 && (marks[j - 1].row > marks[j].row || (marks[j - 1].row == marks[j].row && marks[j - 1].c0 > marks[j].c0)) {
+            let t = marks[j - 1]
+            marks[j - 1] = marks[j]
+            marks[j] = t
+            j -= 1
+        }
+    }
+}

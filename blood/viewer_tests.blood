@@ -121,3 +121,13 @@ test "t hides the sidebar and widens the content; ? opens a modal help" {
     let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
     assert !s.help
 }
+
+test "pages move by the terminal height less 2, half pages by half that" {
+    let s = sample_viewer()
+    let app = tui.TestApp.new<u8>(40, 15)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert on_key(mut s, key(' ')) is .Redraw
+    assert s.top == 13
+    assert on_key(mut s, key('d')) is .Redraw
+    assert s.top == 19
+}

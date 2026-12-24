@@ -33,16 +33,29 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
   markdown (TOC included), image-only blocks as image rows. Inline `<br>` is dropped, as in viewmd.
 - `<details>` open with a `▾ summary` row and an inset body (13).
 - Frontmatter key/value table with viewmd's line parser, not a YAML parser (16).
+- Search (20-24): `/` with live matches, Enter commits and jumps with viewmd's context rows, `n`/`N`
+  wrap, Esc clears; yellow and orange highlights in prose, code, table cells, headings and list
+  markers; `k of N` counter and red miss bar; scrollbar ticks (`─`, `═` for several).
+- OpenTUI's prose wrap: a row may end after `- / \ . , ; : ! ? ( ) [ ] { }`, inside a word too; a
+  word that fills the row may carry its space onto the next one; inline code breaks like prose,
+  table cells keep it whole and split it row by row with caps; a wrapped H1 pads its text once.
+- viewmd's scroll height (last block's bottom margin, tail as long as the viewport less the
+  overlay), page and half page by the terminal height, and no current heading above the first
+  one when a frontmatter table leads (`N` from the first heading returns to it).
 
 ## Deliberate differences
 
 - viewmd bugs not copied: extra blank `▌` rows between quote children, quotes dropped from JSON
-  strings in highlighted code, a `.` lost when it wraps alone, and headings lifted from HTML
-  listed at the end of the TOC (bviewmd keeps document order).
+  strings in highlighted code, the last character of a block lost when its last word overflows
+  the row by one column, headings lifted from HTML listed at the end of the TOC (bviewmd keeps
+  document order), and broken TOC rows at narrow widths.
+- Plain text after a styled span keeps the terminal's default color; OpenTUI switches it to
+  `#ffffff`, so one viewmd paragraph shows two text colors (unreadable on a light theme).
+- `G` on a document with no headings leaves the last row at the top; viewmd scrolls it away.
+- The search cursor is a painted cell; viewmd uses the terminal cursor.
 - bviewmd lays out in one pass, so it cannot look ahead for a `</details>`. A `<details>` that
   never closes insets the rest of the document (viewmd renders it as plain HTML), and one that
   closes inside its own block renders as plain HTML (viewmd searches later blocks for a closer).
-- Frontmatter is not an `n`/`N` stop.
 - The TOC keeps the cursor (focused) or the current heading in view; viewmd's never scrolls by
   itself. viewmd's TOC thumb is one half cell at any length; bviewmd sizes it.
 - Table column alignment (`:--:`, `--:`) is honored; viewmd left-aligns every cell.
@@ -60,16 +73,6 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
 | 17a | Mermaid flowcharts  | `graph` / `flowchart` fences drawn as ASCII, colored by node, fit to width                                                   | L    | `pkg/mermaid` parses and lays out flowcharts (Sugiyama) into a `Scene`, but exports SVG only; needs a Scene-to-cell rasterizer |
 | 17b | Other mermaid types | `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, `gantt`, `pie`, `xychart-beta` (all in `test/mermaid.md`) | XL   | None; `pkg/mermaid` covers flowcharts only                                                                                     |
 | 18  | Graphviz            | `dot` / `digraph` fences converted to mermaid (`dot-to-mermaid.ts`)                                                          | M    | Depends on 17a                                                                                                                 |
-
-### Search
-
-| #   | Item                 | viewmd behavior                                                      | Size | Blood support                            |
-| --- | -------------------- | -------------------------------------------------------------------- | ---- | ---------------------------------------- |
-| 20  | Search bar           | `/` opens it; incremental while typing; Enter commits; Esc clears    | M    | `pkg/tui` input widget exists            |
-| 21  | Match highlight      | All matches yellow, current orange, inside code, tables and headings | M    | Needs a text projection of laid-out rows |
-| 22  | `n/N` on matches     | Next/prev match when a search is active, scroll to it                | S    | Yes                                      |
-| 23  | Counter and miss bar | `k/N` counter; red bar on no match                                   | S    | Yes                                      |
-| 24  | Scrollbar marks      | Match rows painted on the scrollbar track                            | S    | Yes                                      |
 
 ### Scroll and layout chrome
 
@@ -109,7 +112,7 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
 
 1. Quick wins: done.
 2. Daily use: done.
-3. Search: 20-24.
+3. Search: done.
 4. Mouse: 28-30, then 27.
 5. Links: 31-34, then 35.
 6. Highlighting: 11.

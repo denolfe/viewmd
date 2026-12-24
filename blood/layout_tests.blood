@@ -97,3 +97,20 @@ test "render output caps rows and drops trailing blanks" {
     assert d.to_ansi(2) == "  a\n\n"
     assert d.to_ansi() == "  a\n\n  b\n\n  c\n"
 }
+
+test "a row may end after a break character, inside a word too" {
+    assert rows(layout("Fields xxxxxxx.yyyyyyy", 22)) == ["  Fields xxxxxxx.", "  yyyyyyy"]
+    // A word ending in one may fill the row; the space after it then opens the next row.
+    assert rows(layout("Fields are xxxxxx. then", 22)) == ["  Fields are xxxxxx.", "   then"]
+    // A plain word needs room for the space after it.
+    assert rows(layout("Fields are xxxxxxx then", 22)) == ["  Fields are", "  xxxxxxx then"]
+}
+
+test "inline code wraps like prose outside tables" {
+    assert rows(layout("aaaaaaaaaa `bb cc dd`", 22)) == ["  aaaaaaaaaa ▐bb cc", "  dd▌"]
+}
+
+test "a wrapped H1 pads its text once, not each row" {
+    let r = rows(layout("# Alpha beta gamma delta epsilon", 22))
+    assert r == ["", "   Alpha beta gamma ", "  delta epsilon "]
+}

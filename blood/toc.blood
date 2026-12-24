@@ -121,26 +121,28 @@ pub fn offset_for(toc: Vec<TocEntry>, i: u64, h1: bool) -> u64 {
     if n > 0 && !h1 { n + 1 } else { n }
 }
 
-/// Last heading whose row is at or above `fold` (plus slack), else the first heading.
-pub fn near_top(rows: Vec<u64>, fold: u64) -> u64 {
+/// Last heading whose row is at or above `fold` (plus slack), else the first heading, or
+/// `NO_HEADING` when a frontmatter table sits above them all (it is viewmd's topmost heading).
+pub fn near_top(rows: Vec<u64>, fold: u64, front: bool = false) -> u64 {
     if rows.is_empty() { return NO_HEADING }
     let k = first_at_or_after(rows, fold + PIN_TOP_OFFSET + 1)
-    if k == 0 { 0 } else { k - 1 }
+    if k > 0 { k - 1 } else if front { NO_HEADING } else { 0 }
 }
 
 /// Current heading at scroll `top`. Heading and overlay height depend on each other, so this
 /// iterates to a fixed point and stops if an offset repeats (a shallow heading at a deep one's fold).
-pub fn resolve_current(toc: Vec<TocEntry>, rows: Vec<u64>, top: u64, h1: bool) -> (u64, u64) {
+priv fn resolve_current(toc: Vec<TocEntry>, rows: Vec<u64>, top: u64, h1: bool, front: bool = false) -> (u64, u64) {
     if rows.is_empty() { return (NO_HEADING, 0) }
     let offset: u64 = 0
     let seen: Vec<u64> = []
     while true {
-        let next = offset_for(toc, near_top(rows, top + offset), h1)
+        let at = near_top(rows, top + offset, front)
+        let next = if at == NO_HEADING { 0 } else { offset_for(toc, at, h1) }
         if next == offset || seen.contains(next) { break }
         seen.push(offset)
         offset = next
     }
-    (near_top(rows, top + offset), offset)
+    (near_top(rows, top + offset, front), offset)
 }
 
 /// Sticky rows for `current`: its chain minus every heading in view below the overlay. A leading
