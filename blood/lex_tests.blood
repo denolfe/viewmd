@@ -8,12 +8,19 @@ test "fence tags resolve to the filetypes viewmd colors" {
     assert code_filetype("src/main.rs") == "rust"
     assert code_filetype(".zshrc") == "bash"
     assert code_filetype("tsx") == "typescript"
-    for plain in ["c", "sql", "blood", "py3", "console", "jsonc", "udiff", "xhtml", "markdown", ""] {
-        assert code_filetype(plain) == ""
+    for other in ["c", "sql", "blood", "py3", "console", "jsonc", "udiff", "xhtml", "markdown", ""] {
+        assert code_filetype(other) == ""
     }
     assert grammar_of("toml") == .Toml
     assert grammar_of("rust") == .Off
-    assert syntax_lexes("rust") && !syntax_lexes("go") && !syntax_lexes("")
+}
+
+test "tags viewmd has no grammar for keep pkg/syntax colors" {
+    for src in ["```c\nchar *s = \"x\";\n```", "```sql\nSELECT 'x';\n```", "```py3\nprint(\"x\")\n```"] {
+        let d = layout(src, 80)
+        let colored = for r in d.runs { if r.pen.fg == RGB_SYN_STRING { break true } } else { false }
+        assert colored
+    }
 }
 
 test "go colors calls, types by position, constants and labels" {

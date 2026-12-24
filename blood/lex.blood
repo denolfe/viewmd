@@ -54,11 +54,8 @@ priv const GO_PUNCT: str = "!%&()*+,-./:;<=>[]^{|}~"
 priv const ZIG_PUNCT: str = "!%&()*+,-./:;<=>?[]^{|}~"
 priv const TOML_PUNCT: str = "=.,[]{}"
 priv const CSS_PUNCT: str = "~>+-*/=^|$#,.:;{}()[]"
-/// Languages `pkg/syntax` lexes that viewmd also colors; others stay plain, as in viewmd.
-priv const SYNTAX_LANGS: str = "bash python rust json diff javascript typescript"
-
 /// viewmd's filetype for a fence tag (OpenTUI's `infoStringToFiletype` limited to the grammars
-/// viewmd ships), or "" when viewmd shows the block plain.
+/// viewmd ships), or "" when viewmd has no grammar for it.
 pub fn code_filetype(tag: str) -> str {
     let t = tag.trim()
     let end: u64 = 0
@@ -87,10 +84,6 @@ pub fn grammar_of(filetype: str) -> Grammar {
     .Off
 }
 
-/// Whether `pkg/syntax` lexes `filetype` the way viewmd colors it.
-pub fn syntax_lexes(filetype: str) -> bool {
-    !filetype.is_empty() && word_is(filetype, 0, filetype.len(), SYNTAX_LANGS)
-}
 
 /// Lexes one line into spans that cover it end to end, updating `lx` for the next line.
 pub fn lex_line(mut lx: Lex, line: str, mut out: Vec<TokSpan>) {

@@ -12,9 +12,8 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
 - Highlighting for javascript, typescript, bash, python, rust, json, diff (`pkg/syntax`), and for
   go, yaml, toml, html, css and zig with bviewmd's own line lexers (`lex.blood`), which follow
   each grammar's tree-sitter captures (11). Fence tags resolve as OpenTUI's `infoStringToFiletype`
-  does (`yml`, `htm`, `zon`, `src/main.rs`, `.zshrc`); tags viewmd has no grammar for (`c`, `sql`,
-  `blood`, `py3`, `console`, `jsonc`) stay plain. An empty fence draws one blank row, and a box
-  fits its `lang` title.
+  does (`yml`, `htm`, `zon`, `src/main.rs`, `.zshrc`). An empty fence draws one blank row, and a
+  box fits its `lang` title.
 - Interactive viewer: TOC sidebar on the right (collapse, cursor, current heading), sticky ancestor rows,
   status line, help panel, editor round trip, terminal resize.
 - Keys: `j/k`, arrows, `Space/b`, `PgDn/PgUp`, `d/u`, `g/G`, `n/N` (headings), `Tab`, `Esc`, `t`,
@@ -83,6 +82,8 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
 - Token colors come from `pkg/syntax`, not tree-sitter: some tokens differ (TypeScript `string`
   is a keyword color, `${}` in template strings is not split out, shell commands are not
   function-colored).
+- Tags viewmd has no grammar for keep `pkg/syntax`'s colors: `c`, `cpp`, `h`, `sql`, `blood`,
+  `py3`, `python3`, `console`, `fish`, `jsonc`, `json5`. viewmd shows them plain.
 - A `markdown` fence shows its source plain. viewmd hides some of its markers (`# `, `**`, link
   brackets, `~~~` fence lines) and colors fenced code inside it, so the box is not the source.
 - A tab-indented code line is as wide as it is drawn (a tab is two columns). viewmd sizes the box

@@ -337,7 +337,8 @@ priv fn lay_code(mut b: Builder, info: str, text: str) {
     b.code_pad_row(fill, border)
 
     let filetype = code_filetype(lexer_lang)
-    let lexer = syntax.start(if syntax_lexes(filetype) { filetype.clone() } else { "" })
+    // Tags viewmd has no grammar for (`c`, `sql`, `blood`) still get `pkg/syntax`'s colors.
+    let lexer = syntax.start(if filetype.is_empty() { lexer_lang.clone() } else { filetype.clone() })
     let lx = Lex { grammar: grammar_of(filetype) }
     let k = b.open_block(text.replace("\t", "  "), 0)
     for line in lines {
