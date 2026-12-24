@@ -105,6 +105,7 @@ priv struct Builder {
     /// scroll height counts.
     end_margin: bool = false,
     syntax_spans: Vec<syntax.Span> = [],
+    tok_spans: Vec<TokSpan> = [],
     heading_rows: Vec<u64> = [],
 }
 
@@ -311,12 +312,16 @@ priv fn lay_code(mut b: Builder, info: str, text: str) {
     let lang = if tag.is_empty() || tag == "text" { "" } else { tag.clone() }
     let lexer_lang = if tag.is_empty() { detect_lang(text) } else { tag.clone() }
     let lines = text.replace("\t", "  ").lines()
+    // An empty fence still has one (blank) line, as viewmd splits its text on newlines.
+    if lines.is_empty() { lines.push("") }
     let widest: u64 = 0
     for line in lines { widest = std.num.max(widest, cols(line)) }
-    let label_w = if lang.is_empty() { 0 } else { cols(lang) + 3 }
+    // viewmd sizes the box to fit its ` lang ` title; the drawn label adds the leading `─`.
+    let title_w = if lang.is_empty() { 0 } else { cols(lang) + 2 }
+    let label_w = if lang.is_empty() { 0 } else { title_w + 1 }
     let room = b.avail(PAD, PAD)
     let max_inner = if room > CODE_CHROME { room - CODE_CHROME } else { 1 }
-    let inner = std.num.min(std.num.max(widest, label_w), max_inner)
+    let inner = std.num.min(std.num.max(widest, title_w), max_inner)
     let border = Pen { fg: RGB_BORDER }
     let fill = inner + 4
 
@@ -331,10 +336,12 @@ priv fn lay_code(mut b: Builder, info: str, text: str) {
     b.end_row()
     b.code_pad_row(fill, border)
 
-    let lexer = syntax.start(lexer_lang)
+    let filetype = code_filetype(lexer_lang)
+    let lexer = syntax.start(if syntax_lexes(filetype) { filetype.clone() } else { "" })
+    let lx = Lex { grammar: grammar_of(filetype) }
     let k = b.open_block(text.replace("\t", "  "), 0)
     for line in lines {
-        let runs = b.highlight(mut lexer, line)
+        let runs = b.highlight(mut lexer, mut lx, line)
         for row in char_wrap(runs, inner) {
             b.start_row(PAD)
             b.push("│  ", border)
@@ -682,10 +689,18 @@ priv fn Builder.code_pad_row(mut b: Builder, fill: u64, border: Pen) {
     b.end_row()
 }
 
-/// One code line as runs colored by `pkg/syntax`.
-priv fn Builder.highlight(mut b: Builder, mut lexer: syntax.Lexer, line: str) -> Vec<Run> {
-    syntax.lex_line(mut lexer, line, mut b.syntax_spans)
+/// One code line as colored runs, from bviewmd's own lexer when it has the grammar, else `pkg/syntax`.
+priv fn Builder.highlight(mut b: Builder, mut lexer: syntax.Lexer, mut lx: Lex, line: str) -> Vec<Run> {
     let out: Vec<Run> = []
+    if lx.grammar != .Off {
+        lex_line(mut lx, line, mut b.tok_spans)
+        for k in 0..b.tok_spans.len() {
+            let sp = b.tok_spans[k]
+            push_run(mut out, line[sp.start..sp.end].clone(), tok_pen(sp.tok))
+        }
+        return out
+    }
+    syntax.lex_line(mut lexer, line, mut b.syntax_spans)
     for k in 0..b.syntax_spans.len() {
         let sp = b.syntax_spans[k]
         push_run(mut out, line[sp.start..sp.end].clone(), tone_pen(sp.tone))
@@ -917,6 +932,23 @@ priv fn tone_pen(t: syntax.Tone) -> Pen {
         .Deletion => Pen { fg: RGB_RED },
         .Info => Pen { fg: RGB_YELLOW },
         _ => Pen {},
+    }
+}
+
+priv fn tok_pen(t: Tok) -> Pen {
+    match t {
+        .Plain => Pen {},
+        .Punct => Pen { fg: RGB_FG },
+        .Keyword => Pen { fg: RGB_SYN_KEYWORD },
+        .Func => Pen { fg: RGB_SYN_FUNCTION },
+        .Str => Pen { fg: RGB_SYN_STRING },
+        .StrSpecial => Pen { fg: RGB_SYN_SPECIAL },
+        .Number => Pen { fg: RGB_SYN_NUMBER },
+        .Comment => Pen { fg: RGB_SYN_COMMENT, italic: true },
+        .Type => Pen { fg: RGB_SYN_TYPE },
+        .Constant => Pen { fg: RGB_SYN_CONSTANT },
+        .Variable => Pen { fg: RGB_SYN_VARIABLE },
+        .Label => Pen { fg: RGB_SYN_LABEL },
     }
 }
 

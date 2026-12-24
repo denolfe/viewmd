@@ -43,3 +43,5 @@ pub const RGB_SYN_TYPE: u32 = 0x4ec9b0u32
 pub const RGB_SYN_FUNCTION: u32 = 0xdcdcaau32
 pub const RGB_SYN_VARIABLE: u32 = 0x9cdcfeu32
 pub const RGB_SYN_CONSTANT: u32 = 0x4fc1ffu32
+pub const RGB_SYN_SPECIAL: u32 = 0xd7ba7du32
+pub const RGB_SYN_LABEL: u32 = 0xc8c8c8u32

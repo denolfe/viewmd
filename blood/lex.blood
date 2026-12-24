@@ -1,0 +1,1242 @@
+namespace bviewmd
+
+/// Token kinds, one per color viewmd's tree-sitter captures resolve to in its syntax theme.
+@derive(Copy, std.Eq, std.Show)
+pub enum Tok { Plain, Punct, Keyword, Func, Str, StrSpecial, Number, Comment, Type, Constant, Variable, Label }
+
+/// Grammars bviewmd lexes itself; `Off` defers to `pkg/syntax` or plain text.
+@derive(Copy, std.Eq, std.Show)
+pub enum Grammar { Off, Go, Yaml, Toml, Html, Css, Zig }
+
+/// Bytes `start..end` of a line and their token kind.
+@derive(Copy)
+pub struct TokSpan { start: u64, end: u64, tok: Tok }
+
+/// Line lexer state carried from one line of a code block to the next.
+@derive(Copy)
+pub struct Lex {
+    grammar: Grammar,
+    /// Construct still open at line end: a block comment, a raw or multi-line string, a tag, a block scalar.
+    open: u8 = 0,
+    /// YAML: indent of the node that owns an open block scalar.
+    scalar_indent: u64 = 0,
+    /// Go: inside a `const (` (1) or `import (` (2) group.
+    group: u8 = 0,
+    /// HTML: the open tag is `<script` (1) or `<style` (2), whose text is not markup.
+    raw_tag: u8 = 0,
+    /// CSS and Zig: brace depth, and a bit per depth set when that block holds CSS declarations
+    /// or Zig container fields.
+    depth: u64 = 0,
+    decls: u64 = 0,
+    /// CSS: inside a declaration value.
+    in_value: bool = false,
+    /// CSS: the statement so far is an at-rule; `nests` when its block holds rules.
+    at_rule: bool = false,
+    nests: bool = false,
+}
+
+priv const OPEN_COMMENT: u8 = 1u8
+priv const OPEN_STRING: u8 = 2u8
+priv const OPEN_TAG: u8 = 3u8
+priv const OPEN_RAW: u8 = 4u8
+priv const OPEN_SCALAR: u8 = 5u8
+priv const OPEN_LITERAL: u8 = 6u8
+priv const NO_AT: u64 = 0xffffffffffffffff
+
+priv const GO_KEYWORDS: str = "break case const continue default defer else fallthrough for func go goto if import interface package range return select struct switch type var true false nil iota"
+priv const GO_TYPES: str = "any bool byte comparable complex128 complex64 error float32 float64 int int16 int32 int64 int8 rune string uint uint16 uint32 uint64 uint8 uintptr chan map"
+priv const ZIG_KEYWORDS: str = "asm defer errdefer test error const var struct union enum opaque async await suspend nosuspend resume fn return if else switch for while break continue usingnamespace export try catch volatile allowzero noalias addrspace align callconv linksection pub inline noinline extern comptime packed threadlocal true false null undefined unreachable"
+priv const ZIG_TYPES: str = "bool void noreturn type anyerror anyopaque anytype anyframe comptime_int comptime_float isize usize c_char c_short c_ushort c_int c_uint c_long c_ulong c_longlong c_ulonglong c_longdouble f16 f32 f64 f80 f128"
+priv const YAML_WORDS: str = "true True TRUE false False FALSE null Null NULL ~"
+priv const CSS_NESTING: str = "@media @supports @container @layer @document @scope @starting-style @keyframes @-webkit-keyframes"
+/// Operator and delimiter bytes each grammar's queries color; the rest of the text keeps the default.
+priv const GO_PUNCT: str = "!%&()*+,-./:;<=>[]^{|}~"
+priv const ZIG_PUNCT: str = "!%&()*+,-./:;<=>?[]^{|}~"
+priv const TOML_PUNCT: str = "=.,[]{}"
+priv const CSS_PUNCT: str = "~>+-*/=^|$#,.:;{}()[]"
+/// Languages `pkg/syntax` lexes that viewmd also colors; others stay plain, as in viewmd.
+priv const SYNTAX_LANGS: str = "bash python rust json diff javascript typescript"
+
+/// viewmd's filetype for a fence tag (OpenTUI's `infoStringToFiletype` limited to the grammars
+/// viewmd ships), or "" when viewmd shows the block plain.
+pub fn code_filetype(tag: str) -> str {
+    let t = tag.trim()
+    let end: u64 = 0
+    while end < t.len() && t.byte(end) != ' ' && t.byte(end) != '\t' { end += 1 }
+    let tok = t[0..end].lower()
+    let base = tok.clone()
+    let slash = last_byte(base, '/')
+    if slash != NO_AT { base = base[slash + 1..base.len()].clone() }
+    if word_is(base, 0, base.len(), ".bashrc .bash_profile .bash_aliases .bash_logout .profile .kshrc .zshrc .zshenv .zprofile .zlogin .zlogout") { return "bash" }
+    let name = if tok.starts_with(".") { tok[1..tok.len()].clone() } else { tok.clone() }
+    let direct = filetype_of(name)
+    if !direct.is_empty() { return direct }
+    let dot = last_byte(base, '.')
+    if dot == NO_AT || dot + 1 >= base.len() { return "" }
+    filetype_of(base[dot + 1..base.len()].clone())
+}
+
+/// The grammar bviewmd lexes `filetype` with, or `Off`.
+pub fn grammar_of(filetype: str) -> Grammar {
+    if filetype == "go" { return .Go }
+    if filetype == "yaml" { return .Yaml }
+    if filetype == "toml" { return .Toml }
+    if filetype == "html" { return .Html }
+    if filetype == "css" { return .Css }
+    if filetype == "zig" { return .Zig }
+    .Off
+}
+
+/// Whether `pkg/syntax` lexes `filetype` the way viewmd colors it.
+pub fn syntax_lexes(filetype: str) -> bool {
+    !filetype.is_empty() && word_is(filetype, 0, filetype.len(), SYNTAX_LANGS)
+}
+
+/// Lexes one line into spans that cover it end to end, updating `lx` for the next line.
+pub fn lex_line(mut lx: Lex, line: str, mut out: Vec<TokSpan>) {
+    out.clear()
+    match lx.grammar {
+        .Go => lex_go(mut lx, line, mut out),
+        .Yaml => lex_yaml(mut lx, line, mut out),
+        .Toml => lex_toml(mut lx, line, mut out),
+        .Html => lex_html(mut lx, line, mut out),
+        .Css => lex_css(mut lx, line, mut out),
+        .Zig => lex_zig(mut lx, line, mut out),
+        .Off => put(mut out, 0, line.len(), .Plain),
+    }
+}
+
+priv fn filetype_of(name: str) -> str {
+    if word_is(name, 0, name.len(), "bash sh shell zsh ksh") { return "bash" }
+    if name == "python" || name == "py" || name == "pyi" { return "python" }
+    if name == "rust" || name == "rs" { return "rust" }
+    if name == "go" { return "go" }
+    if name == "json" { return "json" }
+    if name == "yaml" || name == "yml" { return "yaml" }
+    if name == "toml" { return "toml" }
+    if name == "html" || name == "htm" { return "html" }
+    if name == "css" { return "css" }
+    if name == "diff" || name == "patch" { return "diff" }
+    if word_is(name, 0, name.len(), "javascript js mjs cjs jsx") { return "javascript" }
+    if word_is(name, 0, name.len(), "typescript ts mts cts tsx") { return "typescript" }
+    if name == "zig" || name == "zon" { return "zig" }
+    ""
+}
+
+// Go
+
+priv fn lex_go(mut lx: Lex, s: str, mut out: Vec<TokSpan>) {
+    let n = s.len()
+    let i: u64 = 0
+    if lx.open != 0 {
+        let pat = if lx.open == OPEN_COMMENT { "*/" } else { "`" }
+        let tok: Tok = if lx.open == OPEN_COMMENT { .Comment } else { .Str }
+        let at = find_at(s, 0, pat)
+        if at == NO_AT {
+            put(mut out, 0, n, tok)
+            return
+        }
+        i = at + pat.len()
+        put(mut out, 0, i, tok)
+        lx.open = 0
+    }
+    let t = skip_ws(s, 0)
+    if lx.group != 0u8 && byte_at(s, t) == ')' { lx.group = 0 }
+    let sig = word_at(s, t, "func")
+    let depth: u64 = 0
+    let results: u64 = 0
+    let qualified = false
+    // Previous identifier: its bounds and whether it was a keyword.
+    let pw_a: u64 = NO_AT
+    let pw_b: u64 = 0
+    let pw_kw = false
+    while i < n {
+        let c = s.byte(i)
+        if c == '/' && byte_at(s, i + 1) == '/' {
+            put(mut out, i, n, .Comment)
+            return
+        }
+        if c == '/' && byte_at(s, i + 1) == '*' {
+            let at = find_at(s, i + 2, "*/")
+            if at == NO_AT {
+                put(mut out, i, n, .Comment)
+                lx.open = OPEN_COMMENT
+                return
+            }
+            put(mut out, i, at + 2, .Comment)
+            i = at + 2
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let e = quoted_end(s, i)
+            put(mut out, i, e, .Str)
+            i = e
+            continue
+        }
+        if c == '`' {
+            let at = find_at(s, i + 1, "`")
+            if at == NO_AT {
+                put(mut out, i, n, .Str)
+                lx.open = OPEN_STRING
+                return
+            }
+            put(mut out, i, at + 1, .Str)
+            i = at + 1
+            continue
+        }
+        if is_digit(c) || (c == '.' && is_digit(byte_at(s, i + 1))) {
+            let e = num_end(s, i)
+            put(mut out, i, e, .Number)
+            i = e
+            continue
+        }
+        if is_id_start(c) {
+            let e = id_end(s, i)
+            let nx = skip_ws(s, e)
+            let nc = byte_at(s, nx)
+            let p = prev_sig(s, i)
+            let pc = if p == NO_AT { 0u8 } else { s.byte(p) }
+            let after_word = pw_a != NO_AT && p != NO_AT && p + 1 == pw_b && pw_b < i
+            let kw = word_is(s, i, e, GO_KEYWORDS)
+            let tok: Tok = if kw {
+                .Keyword
+            } else if word_is(s, i, e, GO_TYPES) && nc != '(' {
+                .Type
+            } else if nc == '(' {
+                .Func
+            } else if pc == '.' && p + 1 == i && p >= 2 && s.byte(p - 1) == '.' && s.byte(p - 2) == '.' {
+                .Type
+            } else if pc == '.' && p + 1 == i {
+                if qualified || byte_at(s, e) == '{' { .Type } else { .Variable }
+            } else if after_word && pw_kw && word_is(s, pw_a, pw_b, "goto break continue") {
+                .Label
+            } else if p == NO_AT && nc == ':' && byte_at(s, nx + 1) != '=' && skip_ws(s, nx + 1) >= n {
+                .Label
+            } else if (after_word && pw_kw && word_is(s, pw_a, pw_b, "const")) || (lx.group == 1u8 && p == NO_AT) {
+                .Constant
+            } else if (after_word && pw_kw && word_is(s, pw_a, pw_b, "package import")) || (lx.group == 2u8 && p == NO_AT) {
+                .Plain
+            } else if go_type_pos(s, i, nc, p, pc, after_word, pw_kw, pw_a, pw_b, sig, results > 0) {
+                if byte_at(s, e) == '.' { .Plain } else { .Type }
+            } else if byte_at(s, e) == '{' {
+                .Type
+            } else if byte_at(s, e) == '.' && go_composite_after(s, e + 1) {
+                .Plain
+            } else {
+                .Variable
+            }
+            qualified = tok == .Plain && byte_at(s, e) == '.'
+            put(mut out, i, e, tok)
+            pw_a = i
+            pw_b = e
+            pw_kw = kw
+            i = e
+            continue
+        }
+        if c == '(' {
+            depth += 1
+            let p = prev_sig(s, i)
+            if sig && results == 0 && p != NO_AT && s.byte(p) == ')' { results = depth }
+        }
+        if c == ')' {
+            if depth == results { results = 0 }
+            if depth > 0 { depth -= 1 }
+        }
+        put(mut out, i, i + 1, sym(c, GO_PUNCT))
+        i += 1
+    }
+    if word_at(s, t, "const") && byte_at(s, skip_ws(s, t + 5)) == '(' { lx.group = 1 }
+    if word_at(s, t, "import") && byte_at(s, skip_ws(s, t + 6)) == '(' { lx.group = 2 }
+}
+
+/// Whether the identifier at `i` sits where Go expects a type: after a name, `]`, a pointer
+/// star, a signature's `)`, a type assertion, or alone in a result list.
+priv fn go_type_pos(s: str, i: u64, nc: u8, p: u64, pc: u8, after_word: bool, pw_kw: bool, pw_a: u64, pw_b: u64, sig: bool, in_results: bool) -> bool {
+    if after_word && pw_kw { return word_is(s, pw_a, pw_b, "type chan") }
+    if after_word { return true }
+    if p == NO_AT { return false }
+    if pc == ']' { return true }
+    if pc == ')' { return sig }
+    if pc == '*' && p + 1 == i {
+        let q = prev_sig(s, p)
+        if q == NO_AT { return false }
+        let qc = s.byte(q)
+        if qc == ']' { return true }
+        if qc == ')' || qc == '(' || qc == ',' { return sig }
+        return is_id(qc) && q + 1 < p && !word_is(s, word_start(s, q + 1), q + 1, GO_KEYWORDS)
+    }
+    if pc == '(' && p > 0 && s.byte(p - 1) == '.' { return true }
+    if in_results && (pc == '(' || pc == ',') { return !is_id_start(nc) }
+    false
+}
+
+/// Whether `pkg.Name{` follows: the identifier at `i` opens a composite literal.
+priv fn go_composite_after(s: str, i: u64) -> bool {
+    if !is_id_start(byte_at(s, i)) { return false }
+    byte_at(s, id_end(s, i)) == '{'
+}
+
+// Zig
+
+priv fn lex_zig(mut lx: Lex, s: str, mut out: Vec<TokSpan>) {
+    let n = s.len()
+    let i: u64 = 0
+    let payload = false
+    let label_ref = false
+    let pw_a: u64 = NO_AT
+    let pw_b: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == '/' && byte_at(s, i + 1) == '/' {
+            put(mut out, i, n, .Comment)
+            return
+        }
+        if c == '\\' && byte_at(s, i + 1) == '\\' {
+            put(mut out, i, n, .Str)
+            return
+        }
+        if c == '"' {
+            let e = quoted_end(s, i)
+            put(mut out, i, e, .Str)
+            i = e
+            continue
+        }
+        if c == '\'' {
+            let e = quoted_end(s, i)
+            put(mut out, i, e, .Plain)
+            i = e
+            continue
+        }
+        if c == '@' && is_id_start(byte_at(s, i + 1)) {
+            let e = id_end(s, i + 1)
+            let tok: Tok = if word_is(s, i, e, "@import @cImport") { .Keyword } else { .Func }
+            put(mut out, i, e, tok)
+            i = e
+            continue
+        }
+        if is_digit(c) {
+            let e = num_end(s, i)
+            put(mut out, i, e, .Number)
+            i = e
+            continue
+        }
+        if is_id_start(c) {
+            let e = id_end(s, i)
+            let nx = skip_ws(s, e)
+            let nc = byte_at(s, nx)
+            let p = prev_sig(s, i)
+            let pc = if p == NO_AT { 0u8 } else { s.byte(p) }
+            let dotted = pc == '.' && p + 1 == i
+            let member = dotted && p > 0 && (is_id(s.byte(p - 1)) || s.byte(p - 1) == ')' || s.byte(p - 1) == ']')
+            let after_decl = pw_a != NO_AT && p != NO_AT && p + 1 == pw_b && word_is(s, pw_a, pw_b, "const var fn")
+            let item_start = p == NO_AT || pc == '{' || pc == ','
+            let in_container = lx.depth > 0 && lx.depth < 64 && (lx.decls & (1u64 << lx.depth)) != 0
+            let tok: Tok = if word_is(s, i, e, ZIG_KEYWORDS) {
+                .Keyword
+            } else if word_is(s, i, e, "and or orelse") {
+                .Punct
+            } else if word_is(s, i, e, ZIG_TYPES) || is_zig_int_type(s, i, e) {
+                .Type
+            } else if payload {
+                .Variable
+            } else if label_ref || (nc == ':' && zig_labels_block(s, nx + 1)) {
+                .Label
+            } else if nc == '(' {
+                .Func
+            } else if member {
+                if pw_a != NO_AT && p == pw_b && word_is(s, pw_a, pw_b, "error") { .Constant } else { .Variable }
+            } else if dotted && nc == '=' && byte_at(s, nx + 1) != '=' && byte_at(s, nx + 1) != '>' {
+                .Variable
+            } else if nc == ':' && byte_at(s, nx + 1) != ':' && !after_decl {
+                .Variable
+            } else if in_container && item_start && (nc == ',' || nc == '=' || nc == '}' || nx >= n) {
+                .Variable
+            } else {
+                .Constant
+            }
+            label_ref = false
+            put(mut out, i, e, tok)
+            pw_a = i
+            pw_b = e
+            i = e
+            continue
+        }
+        if c == '|' && byte_at(s, i + 1) != '|' && byte_at(s, i + 1) != '=' {
+            if payload {
+                payload = false
+            } else {
+                let p = prev_sig(s, i)
+                let after_catch = pw_a != NO_AT && p != NO_AT && p + 1 == pw_b && word_is(s, pw_a, pw_b, "catch else")
+                payload = (p != NO_AT && s.byte(p) == ')') || after_catch
+            }
+        }
+        if c == ':' && is_id_start(byte_at(s, i + 1)) {
+            let p = prev_sig(s, i)
+            label_ref = pw_a != NO_AT && p != NO_AT && p + 1 == pw_b && word_is(s, pw_a, pw_b, "break continue")
+        }
+        if c == '{' {
+            lx.depth += 1
+            if lx.depth < 64 {
+                let bit = 1u64 << lx.depth
+                let p = prev_sig(s, i)
+                let container = pw_a != NO_AT && p != NO_AT && p + 1 == pw_b && word_is(s, pw_a, pw_b, "struct enum union opaque")
+                lx.decls = if container || (p != NO_AT && s.byte(p) == ')' && zig_union_tag(s, p)) { lx.decls | bit } else { lx.decls & ~bit }
+            }
+        }
+        if c == '}' && lx.depth > 0 { lx.depth -= 1 }
+        put(mut out, i, i + 1, sym(c, ZIG_PUNCT))
+        i += 1
+    }
+}
+
+/// Whether a `name:` label precedes a block or loop: `blk: {`, `outer: while`.
+priv fn zig_labels_block(s: str, i: u64) -> bool {
+    let at = skip_ws(s, i)
+    byte_at(s, at) == '{' || word_at(s, at, "while") || word_at(s, at, "for") || word_at(s, at, "inline")
+}
+
+/// Whether the `)` at `close` ends `union(enum)` or `enum(u8)`, which open a container body.
+priv fn zig_union_tag(s: str, close: u64) -> bool {
+    let k = close
+    while k > 0 && s.byte(k) != '(' { k -= 1 }
+    if k == 0 { return false }
+    let w = prev_sig(s, k)
+    w != NO_AT && word_is(s, word_start(s, w + 1), w + 1, "union enum")
+}
+
+/// `i8`, `u32`, `u128`: Zig's arbitrary-width integer types.
+priv fn is_zig_int_type(s: str, a: u64, b: u64) -> bool {
+    if b - a < 2 || (s.byte(a) != 'i' && s.byte(a) != 'u') { return false }
+    for k in a + 1..b { if !is_digit(s.byte(k)) { return false } }
+    true
+}
+
+// YAML
+
+priv fn lex_yaml(mut lx: Lex, s: str, mut out: Vec<TokSpan>) {
+    let n = s.len()
+    let ind = skip_ws(s, 0)
+    if lx.open == OPEN_SCALAR {
+        if ind >= n {
+            put(mut out, 0, n, .Plain)
+            return
+        }
+        if ind > lx.scalar_indent {
+            put(mut out, 0, ind, .Plain)
+            put(mut out, ind, n, .Str)
+            return
+        }
+        lx.open = 0
+    }
+    if ind == 0 && byte_at(s, 0) == '%' {
+        put(mut out, 0, n, .Keyword)
+        return
+    }
+    let i = ind
+    put(mut out, 0, i, .Plain)
+    if ind == 0 && (starts_at(s, 0, "---") || starts_at(s, 0, "...")) {
+        put(mut out, 0, 3, .Punct)
+        i = 3
+    }
+    while byte_at(s, i) == '-' && (i + 1 == n || s.byte(i + 1) == ' ') {
+        let e = skip_ws(s, i + 1)
+        put(mut out, i, i + 1, .Punct)
+        put(mut out, i + 1, e, .Plain)
+        i = e
+    }
+    let owner = i
+    // `? key` spells out a mapping key; its value follows on a `: value` line.
+    if byte_at(s, i) == '?' && (i + 1 == n || s.byte(i + 1) == ' ') {
+        put(mut out, i, i + 1, .Punct)
+        yaml_value(mut lx, s, i + 1, n, owner, true, mut out)
+        return
+    }
+    let key_end = yaml_key_end(s, i, n)
+    if key_end != NO_AT {
+        put(mut out, i, key_end, .Variable)
+        i = key_end
+        let e = skip_ws(s, i)
+        put(mut out, i, e, .Plain)
+        i = e
+        put(mut out, i, i + 1, .Punct)
+        i += 1
+    } else {
+        owner = ind
+    }
+    yaml_value(mut lx, s, i, n, owner, false, mut out)
+}
+
+/// End of the mapping key that starts at `i` (before its `:`), or `NO_AT`.
+priv fn yaml_key_end(s: str, i: u64, stop: u64) -> u64 {
+    if i >= stop { return NO_AT }
+    let c = s.byte(i)
+    if c == '"' || c == '\'' {
+        let e = quoted_end(s, i)
+        let at = skip_ws(s, e)
+        if at < stop && s.byte(at) == ':' && (at + 1 >= stop || s.byte(at + 1) == ' ') { return e }
+        return NO_AT
+    }
+    if c == '#' || c == '&' || c == '*' || c == '!' || c == '|' || c == '>' || c == '[' || c == '{' { return NO_AT }
+    let j = i
+    while j < stop {
+        let d = s.byte(j)
+        if d == '#' && j > i && s.byte(j - 1) == ' ' { return NO_AT }
+        if d == ':' && (j + 1 >= stop || s.byte(j + 1) == ' ') {
+            let e = j
+            while e > i && s.byte(e - 1) == ' ' { e -= 1 }
+            return e
+        }
+        j += 1
+    }
+    NO_AT
+}
+
+/// Lexes a node from `i`: scalars, anchors, tags, flow collections, a block scalar header.
+/// `as_key` colors its scalars as a mapping key.
+priv fn yaml_value(mut lx: Lex, s: str, start: u64, n: u64, owner: u64, as_key: bool, mut out: Vec<TokSpan>) {
+    let i = start
+    let in_flow = false
+    while i < n {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' {
+            put(mut out, i, i + 1, .Plain)
+            i += 1
+            continue
+        }
+        if c == '#' && (i == 0 || s.byte(i - 1) == ' ') {
+            put(mut out, i, n, .Comment)
+            return
+        }
+        if c == '&' || c == '*' {
+            let e = i + 1
+            while e < n && s.byte(e) != ' ' && s.byte(e) != ',' && s.byte(e) != ']' && s.byte(e) != '}' { e += 1 }
+            put(mut out, i, i + 1, .Punct)
+            put(mut out, i + 1, e, .Label)
+            i = e
+            continue
+        }
+        if c == '!' {
+            let e = i
+            while e < n && s.byte(e) != ' ' { e += 1 }
+            put(mut out, i, e, .Type)
+            i = e
+            continue
+        }
+        if (c == '|' || c == '>') && !in_flow {
+            let e = i + 1
+            while e < n && (s.byte(e) == '-' || s.byte(e) == '+' || is_digit(s.byte(e))) { e += 1 }
+            let rest = skip_ws(s, e)
+            if rest >= n || s.byte(rest) == '#' {
+                put(mut out, i, e, .Punct)
+                lx.open = OPEN_SCALAR
+                lx.scalar_indent = owner
+                i = e
+                continue
+            }
+        }
+        if c == '"' || c == '\'' {
+            let e = quoted_end(s, i)
+            let tok: Tok = if (as_key && !in_flow) || (in_flow && yaml_flow_key(s, e, n)) { .Variable } else { .Str }
+            put(mut out, i, e, tok)
+            i = e
+            continue
+        }
+        if c == '[' || c == '{' || c == ']' || c == '}' || c == ',' {
+            if c == '[' || c == '{' { in_flow = true }
+            put(mut out, i, i + 1, .Punct)
+            i += 1
+            continue
+        }
+        if in_flow && c == ':' {
+            put(mut out, i, i + 1, .Punct)
+            i += 1
+            continue
+        }
+        // A plain scalar runs to a comment, or in a flow collection to its next indicator.
+        let e = i
+        while e < n {
+            let d = s.byte(e)
+            if d == '#' && s.byte(e - 1) == ' ' { break }
+            if in_flow && (d == ',' || d == ']' || d == '}' || (d == ':' && (e + 1 >= n || s.byte(e + 1) == ' '))) { break }
+            e += 1
+        }
+        let end = e
+        while end > i && s.byte(end - 1) == ' ' { end -= 1 }
+        let tok: Tok = if (as_key && !in_flow) || (in_flow && yaml_flow_key(s, end, n)) {
+            .Variable
+        } else if word_is(s, i, end, YAML_WORDS) {
+            .Keyword
+        } else if is_yaml_number(s, i, end) {
+            .Number
+        } else {
+            .Str
+        }
+        put(mut out, i, end, tok)
+        i = end
+    }
+}
+
+priv fn yaml_flow_key(s: str, e: u64, n: u64) -> bool {
+    let at = skip_ws(s, e)
+    at < n && s.byte(at) == ':' && (at + 1 >= n || s.byte(at + 1) == ' ')
+}
+
+/// YAML 1.2 core schema numbers: decimal, `0x`, `0o`, floats, `.inf`, `.nan`.
+priv fn is_yaml_number(s: str, a: u64, b: u64) -> bool {
+    if a >= b { return false }
+    let i = a
+    if s.byte(i) == '-' || s.byte(i) == '+' { i += 1 }
+    if i >= b { return false }
+    if word_is(s, i, b, ".inf .Inf .INF") { return true }
+    if word_is(s, a, b, ".nan .NaN .NAN") { return true }
+    if s.byte(i) == '0' && i + 1 < b && (s.byte(i + 1) == 'x' || s.byte(i + 1) == 'o') {
+        if i + 2 >= b { return false }
+        for k in i + 2..b { if !is_hex(s.byte(k)) { return false } }
+        return true
+    }
+    let digits = false
+    let dot = false
+    let exp = false
+    let k = i
+    while k < b {
+        let c = s.byte(k)
+        if is_digit(c) {
+            digits = true
+        } else if c == '.' && !dot && !exp {
+            dot = true
+        } else if (c == 'e' || c == 'E') && digits && !exp {
+            exp = true
+            if k + 1 < b && (s.byte(k + 1) == '-' || s.byte(k + 1) == '+') { k += 1 }
+        } else {
+            return false
+        }
+        k += 1
+    }
+    digits
+}
+
+// TOML
+
+priv fn lex_toml(mut lx: Lex, s: str, mut out: Vec<TokSpan>) {
+    let n = s.len()
+    let i: u64 = 0
+    if lx.open != 0 {
+        let pat = if lx.open == OPEN_STRING { "\"\"\"" } else { "'''" }
+        let at = find_at(s, 0, pat)
+        if at == NO_AT {
+            put(mut out, 0, n, .Str)
+            return
+        }
+        i = toml_quote_run(s, at + 3, pat.byte(0))
+        put(mut out, 0, i, .Str)
+        lx.open = 0
+    }
+    let t = skip_ws(s, i)
+    if i == 0 && byte_at(s, t) == '[' {
+        put(mut out, 0, t, .Plain)
+        toml_header(s, t, mut out)
+        return
+    }
+    let key_ctx = i == 0
+    let braces: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == '#' {
+            put(mut out, i, n, .Comment)
+            return
+        }
+        if starts_at(s, i, "\"\"\"") || starts_at(s, i, "'''") {
+            let pat = if c == '"' { "\"\"\"" } else { "'''" }
+            let at = find_at(s, i + 3, pat)
+            if at == NO_AT {
+                put(mut out, i, n, .Str)
+                lx.open = if c == '"' { OPEN_STRING } else { OPEN_LITERAL }
+                return
+            }
+            let e = toml_quote_run(s, at + 3, c)
+            put(mut out, i, e, .Str)
+            i = e
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let e = if c == '"' { quoted_end(s, i) } else { literal_end(s, i) }
+            put(mut out, i, e, .Str)
+            i = e
+            continue
+        }
+        if c == '=' {
+            key_ctx = false
+        } else if c == '{' {
+            braces += 1
+            key_ctx = true
+        } else if c == ',' && braces > 0 {
+            key_ctx = true
+        } else if c == '}' && braces > 0 {
+            braces -= 1
+        }
+        if key_ctx && is_toml_key(c) {
+            let e = i
+            while e < n && is_toml_key(s.byte(e)) { e += 1 }
+            let after = byte_at(s, skip_ws(s, e))
+            if after == '=' || after == '.' {
+                put(mut out, i, e, .Variable)
+                i = e
+                continue
+            }
+        }
+        if is_toml_key(c) || c == '+' {
+            let e = i
+            while e < n && (is_toml_key(s.byte(e)) || s.byte(e) == '.' || s.byte(e) == ':' || s.byte(e) == '+') { e += 1 }
+            if is_toml_date(s, i, e) && byte_at(s, e) == ' ' && is_digit(byte_at(s, e + 1)) && byte_at(s, e + 3) == ':' {
+                e += 1
+                while e < n && (is_toml_key(s.byte(e)) || s.byte(e) == '.' || s.byte(e) == ':' || s.byte(e) == '+') { e += 1 }
+            }
+            let tok: Tok = if word_is(s, i, e, "true false") {
+                .Keyword
+            } else if is_toml_date(s, i, e) {
+                .StrSpecial
+            } else if is_digit(c) || c == '+' || c == '-' || word_is(s, i, e, "inf nan") {
+                .Number
+            } else {
+                .Plain
+            }
+            put(mut out, i, e, tok)
+            i = e
+            continue
+        }
+        put(mut out, i, i + 1, sym(c, TOML_PUNCT))
+        i += 1
+    }
+}
+
+/// A `[table]` or `[[array]]` header: keys between the brackets, then a trailing comment.
+priv fn toml_header(s: str, start: u64, mut out: Vec<TokSpan>) {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let c = s.byte(i)
+        if c == '#' {
+            put(mut out, i, n, .Comment)
+            return
+        }
+        if c == '"' || c == '\'' {
+            let e = if c == '"' { quoted_end(s, i) } else { literal_end(s, i) }
+            put(mut out, i, e, .Str)
+            i = e
+            continue
+        }
+        if is_toml_key(c) {
+            let e = i
+            while e < n && is_toml_key(s.byte(e)) { e += 1 }
+            put(mut out, i, e, .Variable)
+            i = e
+            continue
+        }
+        put(mut out, i, i + 1, sym(c, TOML_PUNCT))
+        i += 1
+    }
+}
+
+/// End of a multi-line string's closing run: up to two extra quotes belong to the content.
+priv fn toml_quote_run(s: str, e: u64, q: u8) -> u64 {
+    let end = e
+    while end < s.len() && end < e + 2 && s.byte(end) == q { end += 1 }
+    end
+}
+
+priv fn is_toml_key(c: u8) -> bool { is_id(c) || c == '-' }
+
+/// `1979-05-27`, `07:32:00` and their combinations.
+priv fn is_toml_date(s: str, a: u64, b: u64) -> bool {
+    if b - a >= 10 && is_digit(s.byte(a)) && s.byte(a + 4) == '-' && s.byte(a + 7) == '-' { return true }
+    b - a >= 8 && is_digit(s.byte(a)) && s.byte(a + 2) == ':' && s.byte(a + 5) == ':'
+}
+
+// HTML
+
+priv fn lex_html(mut lx: Lex, s: str, mut out: Vec<TokSpan>) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if lx.open == OPEN_COMMENT {
+            let at = find_at(s, i, "-->")
+            if at == NO_AT {
+                put(mut out, i, n, .Comment)
+                return
+            }
+            put(mut out, i, at + 3, .Comment)
+            i = at + 3
+            lx.open = 0
+            continue
+        }
+        if lx.open == OPEN_TAG {
+            i = html_attrs(mut lx, s, i, mut out)
+            continue
+        }
+        if lx.open == OPEN_RAW {
+            let at = find_at(s, i, if lx.raw_tag == 1u8 { "</script" } else { "</style" })
+            if at == NO_AT {
+                put(mut out, i, n, .Plain)
+                return
+            }
+            put(mut out, i, at, .Plain)
+            i = at
+            lx.open = 0
+            lx.raw_tag = 0
+            continue
+        }
+        let c = s.byte(i)
+        if starts_at(s, i, "<!--") {
+            put(mut out, i, i + 4, .Comment)
+            i += 4
+            lx.open = OPEN_COMMENT
+            continue
+        }
+        if c == '<' && byte_at(s, i + 1) == '!' {
+            let at = find_at(s, i, ">")
+            let e = if at == NO_AT { n } else { at }
+            put(mut out, i, e, .Constant)
+            put(mut out, e, std.num.min(e + 1, n), .Punct)
+            i = std.num.min(e + 1, n)
+            continue
+        }
+        let closing = byte_at(s, i + 1) == '/'
+        let name_at = if closing { i + 2 } else { i + 1 }
+        if c == '<' && is_alpha(byte_at(s, name_at)) {
+            let e = name_at
+            while e < n && (is_id(s.byte(e)) || s.byte(e) == '-' || s.byte(e) == ':') { e += 1 }
+            put(mut out, i, name_at, .Punct)
+            put(mut out, name_at, e, .Keyword)
+            lx.raw_tag = if closing { 0u8 } else if word_is_ci(s, name_at, e, "script") { 1u8 } else if word_is_ci(s, name_at, e, "style") { 2u8 } else { 0u8 }
+            lx.open = OPEN_TAG
+            i = e
+            continue
+        }
+        put(mut out, i, i + 1, .Plain)
+        i += 1
+    }
+}
+
+/// Lexes attributes from `i` to the tag's end. Returns where lexing stopped.
+priv fn html_attrs(mut lx: Lex, s: str, start: u64, mut out: Vec<TokSpan>) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let c = s.byte(i)
+        if c == '>' || (c == '/' && byte_at(s, i + 1) == '>') {
+            let e = if c == '>' { i + 1 } else { i + 2 }
+            put(mut out, i, e, .Punct)
+            lx.open = if c == '>' && lx.raw_tag != 0u8 { OPEN_RAW } else { 0 }
+            return e
+        }
+        if c == '"' || c == '\'' {
+            let e = quoted_end(s, i)
+            let inner_end = if e > i + 1 && s.byte(e - 1) == c { e - 1 } else { e }
+            put(mut out, i, i + 1, .Plain)
+            put(mut out, i + 1, inner_end, .Str)
+            put(mut out, inner_end, e, .Plain)
+            i = e
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '=' || c == '/' {
+            put(mut out, i, i + 1, .Plain)
+            i += 1
+            continue
+        }
+        let after_eq = prev_sig(s, i) != NO_AT && s.byte(prev_sig(s, i)) == '='
+        let e = i
+        while e < n && s.byte(e) != ' ' && s.byte(e) != '\t' && s.byte(e) != '>' && s.byte(e) != '=' && !(s.byte(e) == '/' && byte_at(s, e + 1) == '>') { e += 1 }
+        put(mut out, i, e, if after_eq { .Str } else { .Variable })
+        i = e
+    }
+    n
+}
+
+// CSS
+
+priv fn lex_css(mut lx: Lex, s: str, mut out: Vec<TokSpan>) {
+    let n = s.len()
+    let i: u64 = 0
+    let in_attr = false
+    let in_url = false
+    while i < n {
+        if lx.open == OPEN_COMMENT {
+            let at = find_at(s, i, "*/")
+            if at == NO_AT {
+                put(mut out, i, n, .Comment)
+                return
+            }
+            put(mut out, i, at + 2, .Comment)
+            i = at + 2
+            lx.open = 0
+            continue
+        }
+        let c = s.byte(i)
+        if c == '/' && byte_at(s, i + 1) == '*' {
+            put(mut out, i, i + 2, .Comment)
+            i += 2
+            lx.open = OPEN_COMMENT
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let e = quoted_end(s, i)
+            put(mut out, i, e, .Str)
+            i = e
+            continue
+        }
+        if in_url && c != ')' && c != ' ' {
+            let e = i
+            while e < n && s.byte(e) != ')' && s.byte(e) != ' ' { e += 1 }
+            put(mut out, i, e, .Variable)
+            i = e
+            continue
+        }
+        if c == '{' {
+            lx.depth += 1
+            if lx.depth < 64 {
+                let bit = 1u64 << lx.depth
+                lx.decls = if lx.at_rule && lx.nests { lx.decls & ~bit } else { lx.decls | bit }
+            }
+            lx.at_rule = false
+            lx.nests = false
+            lx.in_value = false
+            put(mut out, i, i + 1, .Punct)
+            i += 1
+            continue
+        }
+        if c == '}' {
+            if lx.depth > 0 { lx.depth -= 1 }
+            lx.in_value = false
+            lx.at_rule = false
+            put(mut out, i, i + 1, .Punct)
+            i += 1
+            continue
+        }
+        if c == ';' {
+            lx.in_value = false
+            lx.at_rule = false
+            put(mut out, i, i + 1, .Punct)
+            i += 1
+            continue
+        }
+        if c == ')' { in_url = false }
+        let decl_block = lx.depth > 0 && lx.depth < 64 && (lx.decls & (1u64 << lx.depth)) != 0
+        if c == '@' && is_css_ident_start(s, i + 1) {
+            let e = css_ident_end(s, i + 1)
+            put(mut out, i, e, .Keyword)
+            if !lx.in_value {
+                lx.at_rule = true
+                lx.nests = word_is(s, i, e, CSS_NESTING)
+            }
+            i = e
+            continue
+        }
+        if decl_block && !lx.in_value && !lx.at_rule {
+            if is_css_ident_start(s, i) {
+                let e = css_ident_end(s, i)
+                put(mut out, i, e, .Variable)
+                i = e
+                continue
+            }
+            if c == ':' { lx.in_value = true }
+            put(mut out, i, i + 1, sym(c, CSS_PUNCT))
+            i += 1
+            continue
+        }
+        if lx.in_value || lx.at_rule {
+            let e = css_value_token(s, i, lx.in_value, mut out)
+            if e > i {
+                let url = word_is(s, i, e, "url")
+                i = e
+                if e < n && s.byte(e) == '(' && url {
+                    put(mut out, e, e + 1, .Punct)
+                    i = e + 1
+                    in_url = true
+                }
+                continue
+            }
+            put(mut out, i, i + 1, sym(c, CSS_PUNCT))
+            i += 1
+            continue
+        }
+        // Selectors.
+        if (c == '.' || c == '#') && is_css_ident_start(s, i + 1) {
+            let e = css_ident_end(s, i + 1)
+            put(mut out, i, i + 1, .Punct)
+            put(mut out, i + 1, e, if c == '.' { .Type } else { .Constant })
+            i = e
+            continue
+        }
+        if c == ':' {
+            let e = if byte_at(s, i + 1) == ':' { i + 2 } else { i + 1 }
+            put(mut out, i, e, .Punct)
+            if is_css_ident_start(s, e) {
+                let f = css_ident_end(s, e)
+                put(mut out, e, f, .Variable)
+                i = f
+                // `:nth-child(2n+1)` takes a formula, which tree-sitter-css reads as one plain value.
+                if starts_at(s, e, "nth-") && byte_at(s, f) == '(' {
+                    let close = find_at(s, f, ")")
+                    let g = if close == NO_AT { n } else { close }
+                    put(mut out, f, f + 1, .Punct)
+                    put(mut out, f + 1, g, .Variable)
+                    i = g
+                }
+            } else {
+                i = e
+            }
+            continue
+        }
+        if c == '[' { in_attr = true }
+        if c == ']' { in_attr = false }
+        if is_css_ident_start(s, i) {
+            let e = css_ident_end(s, i)
+            let p = prev_sig(s, i)
+            let value = in_attr && p != NO_AT && s.byte(p) == '='
+            put(mut out, i, e, if value { .Variable } else { .Keyword })
+            i = e
+            continue
+        }
+        if is_digit(c) {
+            let e = css_number(s, i, mut out)
+            i = e
+            continue
+        }
+        // The nesting selector has no color of its own.
+        put(mut out, i, i + 1, if c == '&' { .Plain } else { sym(c, CSS_PUNCT) })
+        i += 1
+    }
+}
+
+/// One value or at-rule prelude token at `i`. Returns its end, or `i` when none starts here.
+priv fn css_value_token(s: str, i: u64, in_value: bool, mut out: Vec<TokSpan>) -> u64 {
+    let n = s.len()
+    let c = s.byte(i)
+    if c == '#' && in_value && i + 1 < n && is_id(s.byte(i + 1)) {
+        let e = css_ident_end(s, i + 1)
+        put(mut out, i, i + 1, sym(c, CSS_PUNCT))
+        put(mut out, i + 1, e, .Str)
+        return e
+    }
+    let sign = (c == '-' || c == '+') && (is_digit(byte_at(s, i + 1)) || (byte_at(s, i + 1) == '.' && is_digit(byte_at(s, i + 2))))
+    if is_digit(c) || sign || (c == '.' && is_digit(byte_at(s, i + 1))) { return css_number(s, i, mut out) }
+    if c == '!' && is_css_ident_start(s, i + 1) {
+        let e = css_ident_end(s, i + 1)
+        put(mut out, i, e, .Keyword)
+        return e
+    }
+    if !is_css_ident_start(s, i) { return i }
+    let e = css_ident_end(s, i)
+    let tok: Tok = if byte_at(s, e) == '(' {
+        .Func
+    } else if in_value || after_keyframes(s, i) {
+        .Variable
+    } else if byte_at(s, skip_ws(s, e)) == ':' {
+        .Variable
+    } else if word_is(s, i, e, "and or not only") {
+        .Punct
+    } else {
+        .Plain
+    }
+    put(mut out, i, e, tok)
+    e
+}
+
+/// A number and its unit. A float's unit takes the number's color; an integer's is a string.
+priv fn css_number(s: str, i: u64, mut out: Vec<TokSpan>) -> u64 {
+    let n = s.len()
+    let e = i
+    if s.byte(e) == '-' || s.byte(e) == '+' { e += 1 }
+    let float = false
+    while e < n && (is_digit(s.byte(e)) || (s.byte(e) == '.' && is_digit(byte_at(s, e + 1)))) {
+        if s.byte(e) == '.' { float = true }
+        e += 1
+    }
+    let u = e
+    while u < n && (is_alpha(s.byte(u)) || s.byte(u) == '%') { u += 1 }
+    if float {
+        put(mut out, i, u, .Number)
+        return u
+    }
+    put(mut out, i, e, .Number)
+    // tree-sitter-css reads `12px/1.5` as `12` and the plain value `px/1.5`.
+    if u > e && byte_at(s, u) == '/' && byte_at(s, u + 1) != ' ' {
+        let v = u + 1
+        while v < n && s.byte(v) != ' ' && s.byte(v) != ';' && s.byte(v) != ',' && s.byte(v) != ')' { v += 1 }
+        put(mut out, e, v, .Variable)
+        return v
+    }
+    put(mut out, e, u, .Str)
+    u
+}
+
+/// Whether the word at `i` names the animation in `@keyframes name`.
+priv fn after_keyframes(s: str, i: u64) -> bool {
+    let p = prev_sig(s, i)
+    if p == NO_AT { return false }
+    let a = p + 1
+    while a > 0 && (is_id(s.byte(a - 1)) || s.byte(a - 1) == '-' || s.byte(a - 1) == '@') { a -= 1 }
+    word_is(s, a, p + 1, "@keyframes @-webkit-keyframes")
+}
+
+priv fn is_css_ident_start(s: str, i: u64) -> bool {
+    let c = byte_at(s, i)
+    if is_alpha(c) || c == '_' || c >= 0x80u8 { return true }
+    c == '-' && (is_alpha(byte_at(s, i + 1)) || byte_at(s, i + 1) == '-' || byte_at(s, i + 1) == '_')
+}
+
+priv fn css_ident_end(s: str, i: u64) -> u64 {
+    let e = i
+    while e < s.len() && (is_id(s.byte(e)) || s.byte(e) == '-' || s.byte(e) >= 0x80u8) { e += 1 }
+    e
+}
+
+// Shared scanning helpers.
+
+/// Appends `start..end` as `tok`, merged into the previous span when it is the same kind.
+priv fn put(mut out: Vec<TokSpan>, start: u64, end: u64, tok: Tok) {
+    if end <= start { return }
+    let n = out.len()
+    if n > 0 && out[n - 1].tok == tok && out[n - 1].end == start {
+        out[n - 1].end = end
+        return
+    }
+    out.push(TokSpan { start, end, tok })
+}
+
+/// End of the quoted run at `i`, after its closing quote, or the line end when it never closes.
+priv fn quoted_end(s: str, i: u64) -> u64 {
+    let q = s.byte(i)
+    let e = i + 1
+    while e < s.len() {
+        let c = s.byte(e)
+        if c == '\\' {
+            e += 2
+            continue
+        }
+        if c == q { return e + 1 }
+        e += 1
+    }
+    s.len()
+}
+
+/// End of a TOML literal string, where a backslash is just a byte.
+priv fn literal_end(s: str, i: u64) -> u64 {
+    let at = find_at(s, i + 1, "'")
+    if at == NO_AT { s.len() } else { at + 1 }
+}
+
+/// End of a number literal: digits, letters (hex digits, suffixes, exponents), `_`, a `.`
+/// before a digit, and an exponent's sign.
+priv fn num_end(s: str, i: u64) -> u64 {
+    let hex = s.byte(i) == '0' && (byte_at(s, i + 1) == 'x' || byte_at(s, i + 1) == 'X')
+    let e = i
+    while e < s.len() {
+        let c = s.byte(e)
+        if is_id(c) {
+            e += 1
+        } else if c == '.' && is_digit(byte_at(s, e + 1)) {
+            e += 1
+        } else if (c == '+' || c == '-') && !hex && e > i && (s.byte(e - 1) == 'e' || s.byte(e - 1) == 'E') {
+            e += 1
+        } else {
+            break
+        }
+    }
+    if e > s.len() { s.len() } else { e }
+}
+
+/// Whether `s[a..b]` is one of the space-separated words in `list`.
+priv fn word_is(s: str, a: u64, b: u64, list: str) -> bool {
+    let w = b - a
+    let k: u64 = 0
+    while k < list.len() {
+        let e = k
+        while e < list.len() && list.byte(e) != ' ' { e += 1 }
+        if e - k == w {
+            let same = for t in 0..w { if s.byte(a + t) != list.byte(k + t) { break false } } else { true }
+            if same { return true }
+        }
+        k = e + 1
+    }
+    false
+}
+
+priv fn word_is_ci(s: str, a: u64, b: u64, word: str) -> bool {
+    if b - a != word.len() { return false }
+    for t in 0..word.len() {
+        let c = s.byte(a + t)
+        let lower = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lower != word.byte(t) { return false }
+    }
+    true
+}
+
+/// Whether the whole word `w` starts at `i`.
+priv fn word_at(s: str, i: u64, w: str) -> bool {
+    starts_at(s, i, w) && !is_id(byte_at(s, i + w.len()))
+}
+
+priv fn starts_at(s: str, i: u64, pat: str) -> bool {
+    if i + pat.len() > s.len() { return false }
+    for k in 0..pat.len() { if s.byte(i + k) != pat.byte(k) { return false } }
+    true
+}
+
+priv fn find_at(s: str, from: u64, pat: str) -> u64 {
+    if pat.len() > s.len() { return NO_AT }
+    let i = from
+    while i + pat.len() <= s.len() {
+        if starts_at(s, i, pat) { return i }
+        i += 1
+    }
+    NO_AT
+}
+
+priv fn last_byte(s: str, c: u8) -> u64 {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == c { return i }
+    }
+    NO_AT
+}
+
+priv fn sym(c: u8, set: str) -> Tok {
+    for k in 0..set.len() { if set.byte(k) == c { return .Punct } }
+    .Plain
+}
+
+priv fn byte_at(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0u8 } }
+
+priv fn skip_ws(s: str, i: u64) -> u64 {
+    let e = i
+    while e < s.len() && (s.byte(e) == ' ' || s.byte(e) == '\t') { e += 1 }
+    e
+}
+
+/// Index of the last non-blank byte before `i`, or `NO_AT`.
+priv fn prev_sig(s: str, i: u64) -> u64 {
+    let k = i
+    while k > 0 {
+        k -= 1
+        if s.byte(k) != ' ' && s.byte(k) != '\t' { return k }
+    }
+    NO_AT
+}
+
+priv fn word_start(s: str, end: u64) -> u64 {
+    let k = end
+    while k > 0 && is_id(s.byte(k - 1)) { k -= 1 }
+    k
+}
+
+priv fn id_end(s: str, i: u64) -> u64 {
+    let e = i
+    while e < s.len() && is_id(s.byte(e)) { e += 1 }
+    e
+}
+
+priv fn is_id_start(c: u8) -> bool { is_alpha(c) || c == '_' }
+priv fn is_id(c: u8) -> bool { is_alpha(c) || is_digit(c) || c == '_' }
+priv fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
