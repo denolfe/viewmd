@@ -42,6 +42,13 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
 - viewmd's scroll height (last block's bottom margin, tail as long as the viewport less the
   overlay), page and half page by the terminal height, and no current heading above the first
   one when a frontmatter table leads (`N` from the first heading returns to it).
+- Mouse (27-30): the wheel scrolls the viewer and the TOC a row per tick; clicks on TOC rows,
+  TOC markers and overlay rows; drag select with OpenTUI's rules (texts the drag's rectangle
+  meets, a focus outside a text clamped to its start or end, list markers, table rules and pipes
+  as texts of their own) in `#d670d6`, copied on release through `pbcopy`/`clip.exe`/`wl-copy`/
+  `xclip`/`xsel`, else OSC 52, with viewmd's `Copied N chars` status for 2.5 s; sidebar seam drag
+  with the hover bar, double press resets; `m` and its help row, a flag that nothing reads, as
+  in viewmd.
 
 ## Deliberate differences
 
@@ -53,6 +60,9 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
   `#ffffff`, so one viewmd paragraph shows two text colors (unreadable on a light theme).
 - `G` on a document with no headings leaves the last row at the top; viewmd scrolls it away.
 - The search cursor is a painted cell; viewmd uses the terminal cursor.
+- A drag selection stays in the content column; viewmd's takes in the TOC and the status line
+  once the pointer reaches them. At narrow widths viewmd may add a blank row after a wrapped
+  list item (OpenTUI's wrap); bviewmd does not.
 - bviewmd lays out in one pass, so it cannot look ahead for a `</details>`. A `<details>` that
   never closes insets the rest of the document (viewmd renders it as plain HTML), and one that
   closes inside its own block renders as plain HTML (viewmd searches later blocks for a closer).
@@ -74,26 +84,18 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
 | 17b | Other mermaid types | `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, `gantt`, `pie`, `xychart-beta` (all in `test/mermaid.md`) | XL   | None; `pkg/mermaid` covers flowcharts only                                                                                     |
 | 18  | Graphviz            | `dot` / `digraph` fences converted to mermaid (`dot-to-mermaid.ts`)                                                          | M    | Depends on 17a                                                                                                                 |
 
-### Scroll and layout chrome
-
-| #   | Item           | viewmd behavior                                         | Size | Blood support    |
-| --- | -------------- | ------------------------------------------------------- | ---- | ---------------- |
-| 27  | Sidebar resize | Drag the seam to set content width; double-click resets | M    | Needs mouse (28) |
-
 ### Mouse
 
-| #   | Item           | viewmd behavior                                                                                                       | Size | Blood support                                  |
-| --- | -------------- | --------------------------------------------------------------------------------------------------------------------- | ---- | ---------------------------------------------- |
-| 28  | Mouse mode     | `m` toggles mouse scroll vs text select; wheel scrolls viewer and TOC                                                 | M    | `pkg/tui` has mouse events and `on_click`      |
-| 29  | Clicks         | TOC row jumps, TOC marker toggles, sticky row jumps, image and link open                                              | M    | Yes                                            |
-| 30  | Copy on select | Drag selects; release copies via `pbcopy`/`wl-copy`/`xclip`/`xsel`/`clip.exe`, else OSC 52; selection color `#d670d6` | L    | Process spawn yes; selection model hand-rolled |
+| #   | Item               | viewmd behavior                                                                     | Size | Blood support                                          |
+| --- | ------------------ | ----------------------------------------------------------------------------------- | ---- | ------------------------------------------------------ |
+| 37  | Select auto-scroll | A drag held within 3 rows of the viewport edge scrolls at 6, 36 or 72 rows a second | S    | `tick_ms` redraws; scroll from `draw` while `dragging` |
 
 ### Links and navigation
 
 | #   | Item             | viewmd behavior                                                                  | Size | Blood support                         |
 | --- | ---------------- | -------------------------------------------------------------------------------- | ---- | ------------------------------------- |
 | 31  | Anchor links     | `#heading` link jumps in the document                                            | S    | Needs heading ids (GitHub slug rules) |
-| 32  | Local doc links  | Relative `.md` link opens in place (link click needs 29)                         | M    | Yes                                   |
+| 32  | Local doc links  | Relative `.md` link opens in place on click                                      | M    | Yes                                   |
 | 33  | Back stack       | `Backspace` returns with scroll and current heading restored                     | M    | Yes                                   |
 | 34  | Breadcrumb trail | Row atop the overlay: origin first, current doc last, clickable crumbs, ellipsis | M    | Yes                                   |
 
@@ -113,7 +115,7 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
 1. Quick wins: done.
 2. Daily use: done.
 3. Search: done.
-4. Mouse: 28-30, then 27.
+4. Mouse: done (37 left).
 5. Links: 31-34, then 35.
 6. Highlighting: 11.
 7. Diagrams: 17a and 18 (rasterize `pkg/mermaid`'s Scene), then 17b. 17b is the highest risk; do a

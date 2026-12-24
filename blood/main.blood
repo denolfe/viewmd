@@ -178,8 +178,9 @@ priv fn render_width() -> u64 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } 
 
 /// Runs the TUI until quit. `e` leaves the TUI, runs the editor, reloads the file, and
 /// starts a fresh runtime, since a `Runtime` serves one `tui.run`.
-priv fn run_viewer(move src: str, path: str, label: str, content_max: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
-    let config = tui.RunConfig { title: "bviewmd", mouse: false }
+priv fn run_viewer(move src: str, path: str, label: str, content_max: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    // The tick lets a status message expire with no input.
+    let config = tui.RunConfig { title: "bviewmd", mouse: true, tick_ms: 250 }
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<u8>(1)
@@ -197,12 +198,13 @@ priv fn run_viewer(move src: str, path: str, label: str, content_max: u64) -> u8
             mut rt, mut state, config, wake, inbox,
             { mut s, mut v => draw(mut s, mut v) },
             { _, move _ => tui.Action.None },
-            { mut s, ev, _ => on_key(mut s, ev) },
+            { mut s, ev, _ => flush_copy(mut s, on_key(mut s, ev)) },
         )
         if status != 0 { return 1 }
         if !state.edit { return 0 }
         state.edit = false
-        state.notice = open_editor(path)
+        let err = open_editor(path)
+        if !err.is_empty() { state.say(err, false) }
         let fresh = try { std.sys.Fs.read_text(path)? } catch {
             std.sys.IoError { .. } => state.src.clone(),
             std.Malformed { .. } => state.src.clone(),
@@ -210,4 +212,14 @@ priv fn run_viewer(move src: str, path: str, label: str, content_max: u64) -> u8
         state.reload(move fresh)
     }
     0
+}
+
+/// Copies the text a mouse release left, then reports it as viewmd does.
+priv fn flush_copy(mut s: Viewer, act: tui.Action) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !s.clip_pending { return act }
+    s.clip_pending = false
+    let r = copy_to_clipboard(s.clip)
+    let msg = copy_status(r, utf16_len(s.clip))
+    if !msg.is_empty() { s.say(msg, r is .Copied) }
+    .Redraw
 }

@@ -29,6 +29,8 @@ pub enum Act {
     ToggleToc,
     ToggleHelp,
     OpenEditor,
+    /// viewmd binds `m` to a mouse flag that nothing reads; the mouse is always on.
+    ToggleMouse,
     StartSearch,
     NextMatch,
     PrevMatch,
@@ -51,6 +53,7 @@ pub fn hints() -> Vec<Hint> {
     [
         Hint { keys: "?", desc: "Toggle this help", group: "General" },
         Hint { keys: "e", desc: "Open in editor", group: "General" },
+        Hint { keys: "m", desc: "Toggle mouse", group: "General" },
         Hint { keys: "q", desc: "Quit", group: "General" },
         Hint { keys: "j / k", desc: "Scroll line", group: "Navigation" },
         Hint { keys: "d / u", desc: "Half page", group: "Navigation" },
@@ -99,6 +102,7 @@ priv fn map_viewer(code: u32, shift: bool, search_on: bool) -> Act {
     if code == 't' { return .ToggleToc }
     if code == '?' { return .ToggleHelp }
     if code == 'e' { return .OpenEditor }
+    if code == 'm' { return .ToggleMouse }
     .Noop
 }
 

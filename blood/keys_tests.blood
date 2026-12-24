@@ -6,6 +6,7 @@ priv fn sk(code: u32) -> Act { map_key(code, 0, .Sidebar, false) }
 test "viewer keys match the help panel" {
     assert vk('?') == .ToggleHelp
     assert vk('e') == .OpenEditor
+    assert vk('m') == .ToggleMouse
     assert vk('q') == .Quit
     assert vk('j') == .Line { down: true }
     assert vk('k') == .Line { down: false }

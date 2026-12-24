@@ -395,14 +395,20 @@ priv fn lay_table(mut b: Builder, tt: [u8], heads: [md.TableColumn], body_at: u6
         if r > 1 && any_wraps { b.table_rule(colw, "├", "┼", "┤", border) }
         let height: u64 = 1
         for c in 0..ncols { height = std.num.max(height, wrapped[r * ncols + c].len()) }
+        let pipes = b.blocks.len()
+        let pipe_text = "│\n".repeat(height - 1)
+        pipe_text.push("│")
+        for _ in 0..ncols + 1 { let _ = b.open_deco(pipe_text.clone()) }
         for li in 0..height {
             b.start_row(PAD)
+            b.deco_at(pipes, li, 0, 1)
             b.push("│", border)
             for c in 0..ncols {
                 let lines = wrapped[r * ncols + c]
                 let line: Vec<Run> = if li < lines.len() { lines[li].clone() } else { [] }
                 b.push(" ", Pen {})
                 b.push_cell(line, colw[c], heads[c].align, first_cell + r * ncols + c)
+                b.deco_at(pipes + c + 1, li, 1, 1)
                 b.push(" │", border)
             }
             b.end_row()
@@ -623,6 +629,7 @@ priv fn Builder.wrap_block(mut b: Builder, segs: Vec<Run>, left: u64, right: u64
             let at = b.row_cols(row) - left - cols(marker)
             b.blocks[k].spans.push(Span { row, col: at, start: 0, end: marker.len() })
             b.blocks[k].pos = marker.len()
+            b.blocks[k].lead = marker.len()
         }
         b.place(k, runs_text(line))
         for r in line { b.push(r.text.clone(), r.pen) }
@@ -676,6 +683,11 @@ priv fn Builder.push_cell(mut b: Builder, line: Vec<Run>, w: u64, align: md.Alig
         .Center => pad / 2,
         _ => 0,
     }
+    if b.blocks[block].x1 == 0 {
+        let x0 = b.row_cols(b.line_starts.len() - 1)
+        b.blocks[block].x0 = x0
+        b.blocks[block].x1 = x0 + w
+    }
     b.push(" ".repeat(left), Pen {})
     // Run by run: the caps a split pill gets on each row are not in the cell text, so they map to nothing.
     for r in line {
@@ -693,8 +705,34 @@ priv fn Builder.table_rule(mut b: Builder, colw: Vec<u64>, left: str, mid: str, 
         s.push("─".repeat(colw[c] + 2))
     }
     s.push(right)
+    let k = b.open_deco(s.clone())
+    let row = b.line_starts.len() - 1
+    let col = b.row_cols(row)
+    b.blocks[k].x0 = col
+    b.blocks[k].x1 = col + cols(s)
+    b.blocks[k].spans.push(Span { row, col, start: 0, end: s.len() })
     b.push(s, border)
     b.end_row()
+}
+
+/// Starts a decoration text: viewmd draws table rules and pipes as texts, so a drag selects them.
+priv fn Builder.open_deco(mut b: Builder, move text: str) -> u64 {
+    b.blocks.push(Block { text, deco: true })
+    b.blocks.len() - 1
+}
+
+/// Shows line `li` of decoration `k` (3-byte glyph lines joined by newlines) `offset` columns
+/// past the current row's end.
+priv fn Builder.deco_at(mut b: Builder, k: u64, li: u64, offset: u64, w: u64) {
+    let row = b.line_starts.len() - 1
+    let col = b.row_cols(row) + offset
+    if b.blocks[k].x1 == 0 {
+        b.blocks[k].x0 = col
+        b.blocks[k].x1 = col + w
+    }
+    let start = li * 4
+    let end = std.num.min(start + 3, b.blocks[k].text.len())
+    b.blocks[k].spans.push(Span { row, col, start, end })
 }
 
 /// Greedy word wrap state. Spaces wait in `gap` until the next word fits on the same row, so

@@ -131,3 +131,75 @@ test "pages move by the terminal height less 2, half pages by half that" {
     assert on_key(mut s, key('d')) is .Redraw
     assert s.top == 19
 }
+
+priv fn mouse(kind: u8, col: u32, row: u32) -> terminal.Event {
+    terminal.Event.Mouse { kind, button: 0, col, row, mods: 0 }
+}
+
+test "the wheel scrolls the viewer a row per tick" {
+    let s = sample_viewer()
+    let app = tui.TestApp.new<u8>(40, 10)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert on_key(mut s, mouse(terminal.MOUSE_SCROLL_DOWN, 5, 5)) is .Redraw
+    assert on_key(mut s, mouse(terminal.MOUSE_SCROLL_DOWN, 5, 5)) is .Redraw
+    assert s.top == 2
+    let _ = on_key(mut s, mouse(terminal.MOUSE_SCROLL_UP, 5, 5))
+    assert s.top == 1
+}
+
+test "a TOC click jumps and focuses the viewer; an overlay click jumps to its heading" {
+    let s = sectioned_viewer()
+    let app = tui.TestApp.new<u8>(80, 12)
+    app.draw { mut v => draw(mut s, mut v) }
+    s.focus = .Sidebar
+    // TOC row 2 is "Install"; its text sits past the indent and marker.
+    let toc_x = (s.hit_w + 1).to_u32()
+    assert on_key(mut s, mouse(terminal.MOUSE_PRESS, toc_x + 6, 2)) is .Redraw
+    assert s.focus == .Viewer
+    let (cur, _) = s.current()
+    assert cur == 1
+    app.draw { mut v => draw(mut s, mut v) }
+    for _ in 0..5u64 { let _ = on_key(mut s, key('j')) }
+    app.draw { mut v => draw(mut s, mut v) }
+    assert s.hit_sticky.len() > 0
+    let top = s.top
+    let _ = on_key(mut s, mouse(terminal.MOUSE_PRESS, 3, 0))
+    assert s.top < top
+}
+
+test "a drag selects text and the release queues it for the clipboard" {
+    let s = sample_viewer()
+    let app = tui.TestApp.new<u8>(40, 10)
+    app.draw { mut v => draw(mut s, mut v) }
+    let _ = on_key(mut s, mouse(terminal.MOUSE_PRESS, 2, 0))
+    assert on_key(mut s, mouse(terminal.MOUSE_DRAG, 6, 2)) is .Redraw
+    assert !s.sel_marks.is_empty()
+    let _ = on_key(mut s, mouse(terminal.MOUSE_RELEASE, 6, 2))
+    assert s.clip_pending && s.clip == "line 0\nline"
+    // A press elsewhere clears the highlight.
+    assert on_key(mut s, mouse(terminal.MOUSE_PRESS, 0, 5)) is .Redraw
+    assert s.sel_marks.is_empty()
+}
+
+test "a seam drag sets the content width; a double press resets it" {
+    let s = sectioned_viewer()
+    let app = tui.TestApp.new<u8>(80, 12)
+    app.draw { mut v => draw(mut s, mut v) }
+    let seam = (s.hit_w + 1).to_u32()
+    let _ = on_key(mut s, mouse(terminal.MOUSE_PRESS, seam, 4))
+    assert on_key(mut s, mouse(terminal.MOUSE_DRAG, 30, 4)) is .Redraw
+    let _ = on_key(mut s, mouse(terminal.MOUSE_RELEASE, 30, 4))
+    assert s.content_override == 28
+    app.draw { mut v => draw(mut s, mut v) }
+    assert s.hit_w + 1 == 30
+    let _ = on_key(mut s, mouse(terminal.MOUSE_PRESS, 30, 4))
+    let _ = on_key(mut s, mouse(terminal.MOUSE_RELEASE, 30, 4))
+    let _ = on_key(mut s, mouse(terminal.MOUSE_PRESS, 30, 4))
+    let _ = on_key(mut s, mouse(terminal.MOUSE_RELEASE, 30, 4))
+    assert s.content_override == 0
+}
+
+test "m is a no-op flag, as in viewmd" {
+    let s = sample_viewer()
+    assert on_key(mut s, key('m')) is .None
+}

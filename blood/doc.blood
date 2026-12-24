@@ -40,6 +40,13 @@ pub struct Block {
     spans: Vec<Span> = [],
     /// Layout cursor: bytes of `text` already placed on rows.
     pos: u64 = 0,
+    /// Bytes of a list marker at the start of `text`; OpenTUI draws it as a text of its own.
+    lead: u64 = 0,
+    /// Columns `[x0, x1)` of a table cell's box; `x1 == 0` for prose, which spans to the right edge.
+    x0: u64 = 0,
+    x1: u64 = 0,
+    /// Table rules and pipes: texts a drag selects but search skips.
+    deco: bool = false,
 }
 
 /// Row `row` shows bytes `[start, end)` of its block's text from column `col`.

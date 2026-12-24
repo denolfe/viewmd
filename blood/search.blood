@@ -30,7 +30,7 @@ pub fn find_matches(d: Doc, pattern: str) -> Vec<Match> {
     let needle = ascii_lower(pattern)
     for k in 0..d.blocks.len() {
         let blk = d.blocks[k]
-        if blk.text.len() < needle.len() { continue }
+        if blk.deco || blk.text.len() < needle.len() { continue }
         let hay = ascii_lower(blk.text)
         let at = blk.skip
         while at + needle.len() <= hay.len() {

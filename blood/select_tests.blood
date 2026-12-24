@@ -1,0 +1,68 @@
+namespace bviewmd
+
+priv fn sel_text(src: str, w: u64, ar: u64, ac: u64, fr: u64, fc: u64) -> str {
+    let d = layout(src, w)
+    selected_text(d, picks(d, Sel { ar, ac, fr, fc }))
+}
+
+test "a forward drag stops before the focus cell; a backward one keeps the anchor cell" {
+    // "one two three" starts at column 2.
+    assert sel_text("one two three", 40, 0, 6, 0, 9) == "two"
+    assert sel_text("one two three", 40, 0, 8, 0, 6) == "two"
+    assert sel_text("one two three", 40, 0, 6, 0, 6) == ""
+}
+
+test "wrapped rows join with their space; separate texts join with a newline" {
+    // At 40 columns the first row ends with "gggg" (columns 32-35).
+    assert sel_text("aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii", 40, 0, 32, 1, 4) == "gggg hh"
+    assert sel_text("one\n\ntwo", 40, 0, 2, 2, 5) == "one\ntwo"
+}
+
+test "a list marker is selected only when the drag's rectangle reaches its column" {
+    // Markers sit at column 2, item text at column 4.
+    assert sel_text("- item\n- other", 40, 0, 6, 1, 6) == "em\not"
+    assert sel_text("- item\n- other", 40, 0, 2, 1, 6) == "- item\n- ot"
+}
+
+test "table texts on one row join bare, pipes and rules included; pill caps drop out" {
+    // The left pipe (column 2) is outside the drag; the inner pipe is at column 6.
+    let t = sel_text("| a | b |\n| - | - |\n| c | d |", 40, 1, 4, 3, 9)
+    assert t == "a│b\n├───┼───┤\nc│d"
+    assert sel_text("use `x` now", 40, 0, 0, 1, 30) == "use x now"
+}
+
+test "a press starts a selection only on text" {
+    let d = layout("one two", 40)
+    assert hits_text(d, 0, 2)
+    assert !hits_text(d, 0, 0)
+    assert !hits_text(d, 5, 2)
+    let list = layout("- item", 40)
+    assert hits_text(list, 0, 2) && hits_text(list, 0, 5)
+}
+
+test "copy counts UTF-16 units and words the status as viewmd does" {
+    assert utf16_len("a😀é") == 4
+    assert copy_status(.Copied, 1) == "Copied 1 char"
+    assert copy_status(.Copied, 15) == "Copied 15 chars"
+    assert copy_status(.Failed, 0) == "Copy failed"
+    assert copy_status(.Empty, 0) == ""
+}
+
+test "the clipboard command follows viewmd's order, and OSC 52 is the fallback" {
+    let all: Vec<str> = ["pbcopy", "wl-copy", "xclip", "xsel", "clip.exe"]
+    assert clipboard_argv(false, 1u8, false, false, all) == ["pbcopy"]
+    assert clipboard_argv(true, 1u8, false, false, all).is_empty()
+    assert clipboard_argv(false, 2u8, false, false, all) == ["clip.exe"]
+    assert clipboard_argv(false, 0u8, false, false, all).is_empty()
+    assert clipboard_argv(false, 0u8, true, true, all) == ["wl-copy"]
+    assert clipboard_argv(false, 0u8, false, true, all) == ["xclip", "-selection", "clipboard"]
+    let xsel: Vec<str> = ["xsel"]
+    assert clipboard_argv(false, 0u8, true, true, xsel) == ["xsel", "--clipboard", "--input"]
+}
+
+test "a focus left of or above a text is its start, and one below it is its end" {
+    let p = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii"
+    // "bbbb" starts at column 7; the second row starts at column 2.
+    assert sel_text(p, 40, 0, 7, 1, 0) == "aaaa b"
+    assert sel_text(p, 40, 0, 7, 5, 10) == "bbbb cccc dddd eeee ffff gggg hhhh iiii"
+}

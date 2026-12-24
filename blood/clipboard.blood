@@ -1,0 +1,79 @@
+namespace bviewmd
+
+/// How a copy ended, as viewmd reports it in the status line.
+@derive(Copy, std.Eq, std.Show)
+pub enum CopyResult { Copied, Empty, Failed }
+
+/// The clipboard command viewmd picks for `os` (`std.os.target_os()`), or `[]` for OSC 52. A local
+/// command wins because a multiplexer can drop OSC 52 silently; over SSH there is no local
+/// clipboard, and X11 or Wayland tools hang without a display. `has(bin)` is in `found`.
+priv fn clipboard_argv(remote: bool, os: u8, wayland: bool, display: bool, found: Vec<str>) -> Vec<str> {
+    if remote { return [] }
+    if os == 1u8 { return if has(found, "pbcopy") { ["pbcopy"] } else { [] } }
+    if os == 2u8 { return if has(found, "clip.exe") { ["clip.exe"] } else { [] } }
+    if !wayland && !display { return [] }
+    if wayland && has(found, "wl-copy") { return ["wl-copy"] }
+    if has(found, "xclip") { return ["xclip", "-selection", "clipboard"] }
+    if has(found, "xsel") { return ["xsel", "--clipboard", "--input"] }
+    []
+}
+
+/// Status-line text for a copy of `chars` UTF-16 units; empty when the copy deserves silence.
+pub fn copy_status(r: CopyResult, chars: u64) -> str {
+    match r {
+        .Copied => if chars == 1 { "Copied 1 char" } else { "Copied ${chars} chars" },
+        .Failed => "Copy failed",
+        .Empty => "",
+    }
+}
+
+/// Puts `text` on the clipboard: the local command, else OSC 52 on stdout (wrapped for tmux or
+/// screen). A blank selection copies nothing.
+pub fn copy_to_clipboard(text: str) -> CopyResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if text.trim().is_empty() { return .Empty }
+    let argv = clipboard_argv(
+        has_env("SSH_CONNECTION") || has_env("SSH_TTY") || has_env("SSH_CLIENT"),
+        std.os.target_os(),
+        has_env("WAYLAND_DISPLAY"),
+        has_env("DISPLAY"),
+        found_tools(),
+    )
+    if !argv.is_empty() { return if run_copy(argv, text) { .Copied } else { .Failed } }
+    let mux = if has_env("TMUX") { terminal.Mux.Tmux } else if has_env("STY") { terminal.Mux.Screen } else { terminal.Mux.None }
+    let seq = terminal.clip_seq_for(text, mux)
+    if seq.is_empty() { return .Failed }
+    let bytes: [u8] = seq
+    let ok = try { std.sys.Stdio.write_out_or_broken_pipe(bytes)? } catch { std.sys.IoError { .. } => false }
+    if ok { .Copied } else { .Failed }
+}
+
+priv fn run_copy(argv: Vec<str>, text: str) -> bool needs { std.sys.Process } {
+    try {
+        let c = std.sys.spawn_stdin(std.sys.argv_command(argv))?
+        let bytes: [u8] = text
+        let wrote = try { c.write_all(bytes)?; true } catch { std.sys.IoError { .. } => false }
+        if !wrote {
+            std.sys.PipeChild.abort(move c)
+            return false
+        }
+        let exit = std.sys.PipeChild.close_exit(move c)?
+        exit is std.sys.Exit.Code { code: 0u8 }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn found_tools() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    for bin in ["pbcopy", "clip.exe", "wl-copy", "xclip", "xsel"] {
+        if std.sys.which(bin, std.sys.WhichMode.BinaryOnly) is .Some(_) { out.push(bin.clone()) }
+    }
+    out
+}
+
+priv fn has_env(name: str) -> bool needs { std.sys.Env } { !(std.sys.Env.var(name) ?? "").is_empty() }
+
+priv fn has(xs: Vec<str>, x: str) -> bool {
+    for y in xs { if y == x { return true } }
+    false
+}

@@ -44,6 +44,14 @@ pub struct Viewer {
     vis: Vec<u64> = [],
     toc_w: u64 = 0,
     toc_term_w: u64 = 0,
+    /// Entry the TOC last scrolled into view; the wheel may move the TOC away from it.
+    toc_followed: u64 = NO_HEADING,
+    /// Geometry of the last frame for mouse hits: content columns (the scrollbar follows),
+    /// rows above the help panel, the overlay rows, and whether the TOC is shown.
+    hit_w: u64 = 0,
+    hit_main_h: u64 = 0,
+    hit_sticky: Vec<u64> = [],
+    hit_toc: bool = false,
     toc_lines: Vec<TocLine> = [],
     /// Inputs `toc_lines` was wrapped for; `toc_fit_w == 0` marks it stale. `toc_lines_w` is
     /// one less than `toc_fit_w` when the rows overflow and a scrollbar takes a column.
@@ -60,9 +68,29 @@ pub struct Viewer {
     matches: Vec<Match> = [],
     index: u64 = NO_MATCH,
     marks: Vec<Mark> = [],
-    /// Error shown in the status line until the next key.
+    /// Status-line message (an error, or `info`) and the clock time it was set; viewmd drops it
+    /// after `NOTICE_NS`.
     notice: str = "",
+    info: bool = false,
+    notice_at: u64 = 0,
+    /// Drag selection, in document rows: `dragging` until the button is released. `sel_marks`
+    /// paint `sel` and stay until the next press.
+    dragging: bool = false,
+    sel: Sel = Sel { ar: 0, ac: 0, fr: 0, fc: 0 },
+    sel_marks: Vec<Mark> = [],
+    /// Text a release left for the run loop to copy; copying needs the process and stdout.
+    clip: str = "",
+    clip_pending: bool = false,
+    /// Sidebar seam: a drag sets `content_override` (0 for none) until a double press resets it.
+    /// `seam_down_at` is the last press, for the double press; `hit_term_w` bounds the drag.
+    content_override: u64 = 0,
+    resizing: bool = false,
+    seam_down_at: u64 = 0,
+    seam_hover: bool = false,
+    hit_term_w: u64 = 0,
 }
+
+pub const NOTICE_NS: u64 = 2_500_000_000
 
 pub fn Viewer.new(move src: str, path: str = "") -> Viewer {
     let toc = outline(src)
@@ -118,11 +146,13 @@ pub fn draw(mut s: Viewer, mut v: tui.View<u8>) {
     let term_w = v.width().to_u64()
     let term_h = v.height().to_u64()
     s.height = if term_h > 1 { term_h - 1 } else { 1 }
+    if !s.notice.is_empty() && std.perf.now_ns() - s.notice_at >= NOTICE_NS { s.notice = "" }
     let has_toc = !s.toc.is_empty()
     if has_toc && s.toc_term_w != term_w { s.refresh_toc(term_w) }
     let shown = has_toc && s.toc_visible
     let toc_w = if shown { s.toc_w } else { 0 }
-    let cap = if has_toc && !shown { s.content_max + s.toc_w } else { s.content_max }
+    let max = if s.content_override > 0 { s.content_override } else { s.content_max }
+    let cap = if has_toc && !shown { max + s.toc_w } else { max }
     let column = if term_w > toc_w + VIEWER_OVERHEAD { term_w - toc_w - VIEWER_OVERHEAD } else { 1 }
     let content_w = std.num.min(cap, column)
     if content_w != s.width { s.relayout(content_w) }
@@ -133,6 +163,11 @@ pub fn draw(mut s: Viewer, mut v: tui.View<u8>) {
     let help_lines = if s.help { help_columns(term_w) } else { [] }
     let help_h = if s.help { std.num.min(help_height(help_lines), s.height) } else { 0 }
     let main_h = s.height - help_h
+    s.hit_w = content_w + 1
+    s.hit_main_h = main_h
+    s.hit_sticky = sticky.clone()
+    s.hit_toc = shown
+    s.hit_term_w = term_w
     v.col(tui.Box.fill()) { mut v =>
         v.row(tui.Box { width: tui.Sizing.fill(), height: tui.Sizing.fixed(main_h.to_u16()) }) { mut v =>
             v.col(tui.Box { width: tui.Sizing.fixed((content_w + 1).to_u16()), height: tui.Sizing.fill() }) { mut v =>
@@ -153,12 +188,17 @@ pub fn draw(mut s: Viewer, mut v: tui.View<u8>) {
 
 /// Decodes one key and applies it. Returns `.Quit`, `.Redraw` or `.None`.
 pub fn on_key(mut s: Viewer, ev: terminal.Event) -> tui.Action {
+    if ev is .Mouse { kind, button, col, row, .. } { return s.on_mouse(kind, button, col.to_u64(), row.to_u64()) }
     let .Key { code, mods, kind, .. } = ev else { return .None }
     if kind == terminal.KEY_RELEASE { return .None }
-    let had_notice = !s.notice.is_empty()
-    s.notice = ""
-    let act = if s.focus == .Search { s.type_key(code, mods) } else { s.apply(map_key(code, mods, s.focus, s.help, s.search_on)) }
-    if had_notice && act is .None { .Redraw } else { act }
+    if s.focus == .Search { s.type_key(code, mods) } else { s.apply(map_key(code, mods, s.focus, s.help, s.search_on)) }
+}
+
+/// Shows `text` in the status line for `NOTICE_NS`.
+pub fn Viewer.say(mut s: Viewer, text: str, info: bool) {
+    s.notice = text.clone()
+    s.info = info
+    s.notice_at = std.perf.now_ns()
 }
 
 pub fn Viewer.apply(mut s: Viewer, act: Act) -> tui.Action {
@@ -210,7 +250,7 @@ pub fn Viewer.apply(mut s: Viewer, act: Act) -> tui.Action {
         },
         .OpenEditor => {
             if s.path.is_empty() {
-                s.notice = "Cannot edit: reading from stdin"
+                s.say("Cannot edit: reading from stdin", false)
                 return .Redraw
             }
             s.edit = true
@@ -224,6 +264,7 @@ pub fn Viewer.apply(mut s: Viewer, act: Act) -> tui.Action {
             s.focus = .Search
             .Redraw
         },
+        .ToggleMouse => .None,
         .NextMatch => s.step_match(true),
         .PrevMatch => s.step_match(false),
         .ClearSearch => {
@@ -264,6 +305,138 @@ pub fn Viewer.type_key(mut s: Viewer, code: u32, mods: u8) -> tui.Action {
         return .None
     }
     s.refresh_search(NO_MATCH)
+    .Redraw
+}
+
+/// The wheel scrolls the viewer or the TOC a row per tick. A left click on a TOC row jumps to
+/// its heading (its marker toggles a parent instead); one on an overlay row jumps to that heading.
+/// A left drag from content text selects it, and the release copies it. A left drag from the
+/// sidebar seam resizes the content; a second press within `DOUBLE_PRESS_NS` resets it.
+pub fn Viewer.on_mouse(mut s: Viewer, kind: u8, button: u8, x: u64, y: u64) -> tui.Action {
+    if s.resizing { return s.resize_to(kind, button, x) }
+    if s.dragging && (kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_RELEASE) { return s.drag_to(kind == terminal.MOUSE_RELEASE, x, y) }
+    let on_seam = s.hit_toc && x == s.hit_w + 1 && y < s.hit_main_h
+    if kind == terminal.MOUSE_MOVE || kind == terminal.MOUSE_LEAVE {
+        let hover = on_seam && kind == terminal.MOUSE_MOVE
+        if hover == s.seam_hover { return .None }
+        s.seam_hover = hover
+        return .Redraw
+    }
+    if y >= s.hit_main_h { return .None }
+    let press = kind == terminal.MOUSE_PRESS && button == 0
+    let had = press && !s.sel_marks.is_empty()
+    if press { s.sel_marks.clear() }
+    if press && on_seam { return s.seam_press() }
+    let act = s.click(kind, button, x, y)
+    if had && act is .None { .Redraw } else { act }
+}
+
+/// viewmd counts two seam presses this close together as a double press.
+pub const DOUBLE_PRESS_NS: u64 = 400_000_000
+/// The narrowest content a seam drag leaves.
+pub const MIN_CONTENT_W: u64 = 20
+
+priv fn Viewer.seam_press(mut s: Viewer) -> tui.Action {
+    let now = std.perf.now_ns()
+    let reset = s.seam_down_at > 0 && now - s.seam_down_at <= DOUBLE_PRESS_NS
+    s.seam_down_at = if reset { 0 } else { now }
+    if reset { s.content_override = 0 }
+    s.resizing = true
+    s.seam_hover = false
+    .Redraw
+}
+
+/// While resizing, every event goes to the seam, as viewmd's full-screen drag shield takes them.
+/// The content becomes `x - 2` columns wide, so the seam follows the pointer.
+priv fn Viewer.resize_to(mut s: Viewer, kind: u8, button: u8, x: u64) -> tui.Action {
+    if kind == terminal.MOUSE_PRESS && button == 0 { return s.seam_press() }
+    if kind == terminal.MOUSE_RELEASE {
+        s.resizing = false
+        // The seam moved under the pointer; viewmd shows it hovered again.
+        s.seam_hover = s.hit_toc && x == s.hit_w + 1
+        return .Redraw
+    }
+    if kind != terminal.MOUSE_DRAG { return .None }
+    // A drag ends the double-press chain, so its own press cannot pair with the next one.
+    s.seam_down_at = 0
+    let room = if s.hit_term_w > s.toc_w + VIEWER_OVERHEAD { s.hit_term_w - s.toc_w - VIEWER_OVERHEAD } else { 0 }
+    let raw = if x > VIEWER_OVERHEAD { x - VIEWER_OVERHEAD } else { 0 }
+    let w = std.num.min(std.num.max(MIN_CONTENT_W, room), std.num.max(MIN_CONTENT_W, raw))
+    if w == s.content_override { return .None }
+    s.content_override = w
+    .Redraw
+}
+
+priv fn Viewer.click(mut s: Viewer, kind: u8, button: u8, x: u64, y: u64) -> tui.Action {
+    let toc_x = s.hit_w + 1
+    let in_toc = s.hit_toc && x >= toc_x
+    if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+        let down = kind == terminal.MOUSE_SCROLL_DOWN
+        return if in_toc { s.wheel_toc(down) } else { s.scroll_by(1, down) }
+    }
+    if kind != terminal.MOUSE_PRESS || button != 0 { return .None }
+    if in_toc { return s.click_toc(x - toc_x, y) }
+    if x >= s.hit_w { return .None }
+    if y >= s.hit_sticky.len() {
+        let row = s.top + y
+        if hits_text(s.doc, row, x) {
+            s.sel = Sel { ar: row, ac: x, fr: row, fc: x }
+            s.dragging = true
+        }
+        return .None
+    }
+    // The search bar covers the right end of the top row.
+    if s.search_on && y == 0 && x + std.num.min(SEARCH_BAR_W, s.hit_w) >= s.hit_w { return .None }
+    let id = s.hit_sticky[y]
+    if id == NO_HEADING { return s.scroll_to(0) }
+    s.jump(id)
+    s.focus = .Viewer
+    .Redraw
+}
+
+/// Moves the selection focus; on `release`, copies the selection as viewmd does. The focus stays
+/// in the content column, where viewmd's selection would take in the TOC too.
+priv fn Viewer.drag_to(mut s: Viewer, release: bool, x: u64, y: u64) -> tui.Action {
+    let fr = s.top + std.num.min(y, if s.hit_main_h > 0 { s.hit_main_h - 1 } else { 0 })
+    s.sel = Sel { fr, fc: std.num.min(x, s.hit_w), ..s.sel }
+    let ps = picks(s.doc, s.sel)
+    s.sel_marks = pick_marks(s.doc, ps)
+    if !release { return .Redraw }
+    s.dragging = false
+    s.clip = selected_text(s.doc, ps)
+    s.clip_pending = true
+    .Redraw
+}
+
+priv fn Viewer.wheel_toc(mut s: Viewer, down: bool) -> tui.Action {
+    let rows = if s.hit_main_h > 1 { s.hit_main_h - 1 } else { 0 }
+    let n = s.toc_lines.len()
+    let max = if n > rows { n - rows } else { 0 }
+    let top = if down { std.num.min(s.toc_top + 1, max) } else if s.toc_top > 0 { s.toc_top - 1 } else { 0 }
+    if top == s.toc_top { return .None }
+    s.toc_top = top
+    .Redraw
+}
+
+/// `x` counts from the sidebar's left edge. Rows sit inside a 1-cell padding left and right, and
+/// below a top padding row until the TOC scrolls.
+priv fn Viewer.click_toc(mut s: Viewer, x: u64, y: u64) -> tui.Action {
+    if (y == 0 && s.toc_top == 0) || x == 0 || x + 1 >= s.toc_w { return .None }
+    let k = s.toc_top + y - 1
+    if k >= s.toc_lines.len() { return .None }
+    let line = s.toc_lines[k]
+    let i = line.entry
+    let head = toc_indent(s.toc[i].level) + TOC_MARKER_W
+    if x - 1 < head {
+        if !line.is_first { return .None }
+        if has_children(s.toc, i) {
+            s.expanded[i] = !s.expanded[i]
+            s.toc_term_w = 0
+            return .Redraw
+        }
+    }
+    s.jump(i)
+    s.focus = .Viewer
     .Redraw
 }
 
@@ -359,6 +532,8 @@ priv fn Viewer.relayout(mut s: Viewer, w: u64) {
     s.doc = layout(s.src, w)
     s.width = w
     if s.search_on { s.refresh_search(s.index) }
+    s.sel_marks.clear()
+    s.dragging = false
     if cur == NO_HEADING || s.doc.heading_rows.len() != s.toc.len() { return }
     let row = s.doc.heading_rows[cur]
     s.top = if s.top >= old_row { row + (s.top - old_row) } else { row - std.num.min(row, old_row - s.top) }
@@ -431,12 +606,15 @@ priv fn draw_content(s: Viewer, mut v: tui.View<u8>, sticky: Vec<u64>, rows: u64
     }
 }
 
-/// Row `i` with search highlights painted over its runs.
+/// Row `i` with search and selection highlights painted over its runs.
 priv fn Viewer.row_runs(s: Viewer, i: u64) -> Vec<Run> {
     let (from, to) = s.doc.line_range(i)
     let out: Vec<Run> = []
     let lo = first_mark(s.marks, i)
-    if lo >= s.marks.len() || s.marks[lo].row != i {
+    let ls = first_mark(s.sel_marks, i)
+    let on_m = lo < s.marks.len() && s.marks[lo].row == i
+    let on_s = ls < s.sel_marks.len() && s.sel_marks[ls].row == i
+    if !on_m && !on_s {
         for k in from..to { out.push(s.doc.runs[k].clone()) }
         return out
     }
@@ -445,10 +623,10 @@ priv fn Viewer.row_runs(s: Viewer, i: u64) -> Vec<Run> {
         let run = s.doc.runs[k]
         let at: u64 = 0
         let piece_at: u64 = 0
-        let piece_pen = mark_pen(s.marks, lo, i, col, run.pen)
+        let piece_pen = s.cell_pen(lo, ls, i, col, run.pen)
         while at < run.text.len() {
             let len = char_len(run.text.byte(at))
-            let pen = mark_pen(s.marks, lo, i, col, run.pen)
+            let pen = s.cell_pen(lo, ls, i, col, run.pen)
             if pen != piece_pen {
                 out.push(Run { text: run.text[piece_at..at].clone(), pen: piece_pen })
                 piece_at = at
@@ -459,7 +637,27 @@ priv fn Viewer.row_runs(s: Viewer, i: u64) -> Vec<Run> {
         }
         if at > piece_at { out.push(Run { text: run.text[piece_at..at].clone(), pen: piece_pen }) }
     }
+    // A selected wrap space lies past the row's last run.
+    let k = ls
+    while on_s && k < s.sel_marks.len() && s.sel_marks[k].row == i {
+        if s.sel_marks[k].c1 > col {
+            out.push(Run { text: " ".repeat(s.sel_marks[k].c1 - col), pen: Pen { bg: RGB_SELECTION_BG } })
+            col = s.sel_marks[k].c1
+        }
+        k += 1
+    }
     out
+}
+
+/// A selected cell takes the selection background over any match highlight; its fg stays.
+priv fn Viewer.cell_pen(s: Viewer, lo: u64, ls: u64, row: u64, col: u64, base: Pen) -> Pen {
+    let pen = mark_pen(s.marks, lo, row, col, base)
+    let k = ls
+    while k < s.sel_marks.len() && s.sel_marks[k].row == row {
+        if col >= s.sel_marks[k].c0 && col < s.sel_marks[k].c1 { return Pen { bg: RGB_SELECTION_BG, ..pen } }
+        k += 1
+    }
+    pen
 }
 
 /// `base` under any mark of row `row` covering column `col` (marks from index `lo` on).
@@ -580,7 +778,12 @@ priv fn draw_sidebar(mut s: Viewer, mut v: tui.View<u8>, cur: u64, main_h: u64) 
     let inner_w = if overflow { s.toc_w - 1 } else { s.toc_w }
     let w = s.toc_lines_w
     s.scroll_toc(cur, rows)
-    v.col(tui.Box { width: tui.Sizing.fixed(inner_w.to_u16()), height: tui.Sizing.fill(), padding: tui.Insets { top: 1u8, left: 1u8, right: 1u8 } }) { mut v =>
+    // The left padding column is the resize seam; hovering shows a bar there.
+    v.col(tui.Box { width: tui.Sizing.fixed(1), height: tui.Sizing.fill() }) { mut v =>
+        if !s.seam_hover { return }
+        for _ in 0..main_h { v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v => v.span("▏", tui.Style { foreground: tui.Color.hex(RGB_MUTED), background: tui.Color.hex(RGB_TOC_FOCUS_BG) }) } }
+    }
+    v.col(tui.Box { width: tui.Sizing.fixed((inner_w - 1).to_u16()), height: tui.Sizing.fill(), padding: tui.Insets { top: if s.toc_top > 0 { 0u8 } else { 1u8 }, right: 1u8 } }) { mut v =>
         draw_toc(s, mut v, cur, rows, w)
     }
     if overflow {
@@ -603,6 +806,7 @@ priv fn Viewer.wrap_toc(mut s: Viewer, w: u64) {
         }
     }
     s.toc_lines_w = w
+    s.toc_followed = NO_HEADING
 }
 
 /// Keeps the cursor (focused) or the current heading in view.
@@ -616,7 +820,8 @@ priv fn Viewer.scroll_toc(mut s: Viewer, cur: u64, rows: u64) {
             last = k
         }
     }
-    if first != NO_HEADING && rows > 0 {
+    if first != NO_HEADING && rows > 0 && follow != s.toc_followed {
+        s.toc_followed = follow
         if first < s.toc_top { s.toc_top = first }
         if last >= s.toc_top + rows { s.toc_top = last + 1 - std.num.min(rows, last + 1 - first) }
     }
@@ -627,8 +832,10 @@ priv fn Viewer.scroll_toc(mut s: Viewer, cur: u64, rows: u64) {
 /// The current heading is bright and bold; the cursor row is shaded while the sidebar has focus.
 priv fn draw_toc(s: Viewer, mut v: tui.View<u8>, cur: u64, rows: u64, w: u64) {
     let is_focused = s.focus == .Sidebar
+    // As in viewmd's scrollbox, the top padding row scrolls away with the entries.
+    let start = if s.toc_top > 0 { s.toc_top - 1 } else { 0 }
     let end = std.num.min(s.toc_top + rows, s.toc_lines.len())
-    for k in s.toc_top..end {
+    for k in start..end {
         let line = s.toc_lines[k]
         let i = line.entry
         let is_current = i == cur
@@ -670,6 +877,10 @@ priv fn inherit(p: Pen, base: Pen) -> Pen {
 }
 
 priv fn draw_status(s: Viewer, mut v: tui.View<u8>, w: u64) {
+    if !s.notice.is_empty() && s.info {
+        v.rich(.{ height: tui.Sizing.fixed(1) }) { mut v => v.span(fit(" ${s.notice}", w).0, tui.Style { foreground: tui.Color.hex(RGB_FG) }) }
+        return
+    }
     if !s.notice.is_empty() {
         let bg = tui.Color.hex(RGB_RED)
         let (kept, kw) = fit(" ${s.notice}", w)
