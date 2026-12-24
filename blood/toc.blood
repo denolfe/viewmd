@@ -32,8 +32,22 @@ pub fn outline(src: str) -> Vec<TocEntry> {
     let fm = split_frontmatter(src)
     let body = if fm.body > 0 { src[fm.body..src.len()].clone() } else { src.clone() }
     outline_into(mut toc, mut open, body)
+    link_parents(mut toc)
     number_lines(mut toc, src, fm.body)
     toc
+}
+
+/// Sets each entry's parent to the nearest earlier entry of a lower level, and its depth. The
+/// stack holds the open entries, levels rising, so the pass is linear in the heading count.
+priv fn link_parents(mut toc: Vec<TocEntry>) {
+    let open: Vec<u64> = []
+    for i in 0..toc.len() {
+        while !open.is_empty() && toc[open[open.len() - 1]].level >= toc[i].level { open.truncate(open.len() - 1) }
+        let parent = if open.is_empty() { NO_HEADING } else { open[open.len() - 1] }
+        toc[i].parent = parent
+        toc[i].depth = if parent == NO_HEADING { 0 } else { toc[parent].depth + 1 }
+        open.push(i)
+    }
 }
 
 /// Turns each heading's byte offset in the body into its 1-based line in `src`, counting the
@@ -84,9 +98,7 @@ priv fn push_entry(mut toc: Vec<TocEntry>, level: u64, text: [u8], mut sc: md.In
     sc.parse(text) { iev => on_toc_inline(mut st, iev) }
     let plain = ""
     for r in st.segs { if !is_pill_cap(r) { plain.push(r.text) } }
-    let parent = parent_for(toc, level)
-    let depth = if parent == NO_HEADING { 0 } else { toc[parent].depth + 1 }
-    toc.push(TocEntry { level, text: plain, parent, depth, parts: move st.segs, raw: bytes_str(text), line: at })
+    toc.push(TocEntry { level, text: plain, parent: NO_HEADING, depth: 0, parts: move st.segs, raw: bytes_str(text), line: at })
 }
 
 priv const NO_LINE: u64 = 0xffffffffffffffff
@@ -206,14 +218,6 @@ priv fn is_pill_cap(r: Run) -> bool {
     (r.text == PILL_LEFT || r.text == PILL_RIGHT) && (r.pen.fg == RGB_CODESPAN_BG || r.pen.fg == RGB_KBD_BG)
 }
 
-priv fn parent_for(toc: Vec<TocEntry>, level: u64) -> u64 {
-    let k = toc.len()
-    while k > 0 {
-        k -= 1
-        if toc[k].level < level { return k }
-    }
-    NO_HEADING
-}
 
 /// Heading text as viewmd's `MutedInline` shows it: links flattened, images by alt text, code
 /// and key caps as pills.

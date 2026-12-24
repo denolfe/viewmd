@@ -4,6 +4,14 @@ priv fn sample_toc() -> Vec<TocEntry> {
     outline("# Title\n\n## Install `npm`\n\n### Linux\n\n## Usage\n")
 }
 
+test "a heading's parent is the nearest earlier heading of a lower level" {
+    let toc = outline("## A\n\n#### B\n\n### C\n\n# D\n\n### E\n\n## F")
+    let parents: Vec<u64> = []
+    for e in toc { parents.push(e.parent) }
+    assert parents == [NO_HEADING, 0, 0, NO_HEADING, 3, 3]
+    assert toc[1].depth == 1 && toc[4].depth == 1 && toc[3].depth == 0
+}
+
 test "outline keeps levels, plain text and parents" {
     let toc = sample_toc()
     assert toc.len() == 4

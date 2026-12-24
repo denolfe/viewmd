@@ -54,15 +54,17 @@ pub fn slugify(text: str) -> str {
 /// Ids of the headings in order; repeats get `-2`, `-3` and so on, an empty slug `section`.
 pub fn heading_ids(toc: Vec<TocEntry>) -> Vec<str> {
     let out: Vec<str> = []
+    let seen = std.Set.new<str>()
     for e in toc {
         let base = slugify(e.raw)
         if base.is_empty() { base = "section" }
         let id = base.clone()
         let n: u64 = 2
-        while out.contains(id) {
+        while seen.contains(id) {
             id = "${base}-${n}"
             n += 1
         }
+        seen.insert(id.clone())
         out.push(id)
     }
     out
