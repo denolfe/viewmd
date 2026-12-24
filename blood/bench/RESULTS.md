@@ -59,8 +59,20 @@ and one to two for interactive use.
 
 `pkg/tui` carried viewmd's hardest UI (TOC, sticky overlay, help drawer, editor suspend and resume) with
 plain rows and boxes; no custom widget was needed. The per-key cost on `large` went from ~9 to ~24 ms per
-500 keys. Each frame now rescans the 900-entry TOC (width, visible rows, `has_h1`); caching those is the
-obvious next fix. bviewmd is still faster on every row, but the `j` ratio on `large` fell from ~10x to ~4x.
+500 keys. Each frame now rescans the 900-entry TOC (width, visible rows, `has_h1`). bviewmd is still faster
+on every row, but the `j` ratio on `large` fell from ~10x to ~4x.
+
+## Future improvements
+
+- **Cache per-document and per-collapse TOC work.** bviewmd draws in immediate mode, so every key recomputes
+  `has_h1`, the visible TOC rows and the sidebar width. viewmd caches `hasH1` once per document
+  (`createFold`) and the visible rows on `[toc, expanded]`, and it re-renders App only when the current or
+  visible headings change, so its uncached width runs about once per section. To match:
+  1. Store `has_h1` when `outline` builds the TOC.
+  2. Store the visible rows and the sidebar width; recompute only when `expanded` or the terminal width changes.
+  3. Rerun `run.sh` and update the `j` rows above.
+- **Editor line position.** `e` opens the file without a line, because rows carry no source line. viewmd
+  opens at the current heading.
 
 ## viewmd findings that do not depend on blood
 
