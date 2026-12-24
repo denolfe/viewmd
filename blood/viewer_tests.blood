@@ -54,7 +54,7 @@ test "the TOC sits on the right and the status line names the file" {
     let row = app.row(1)
     assert row.contains("▾ Title")
     assert row.find("▾ Title")? > 40
-    assert app.row(19).contains(" bviewmd  guide.md")
+    assert app.row(19).contains(" bviewmd  docs/guide.md")
 }
 
 test "scrolling past a heading pins its ancestors over the content" {

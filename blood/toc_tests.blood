@@ -27,29 +27,39 @@ test "collapsing an entry hides its subtree only" {
 test "current heading is the last one at the fold, with its ancestor rows" {
     let toc = sample_toc()
     let rows: Vec<u64> = [0, 10, 20, 30]
-    assert resolve_current(toc, rows, 0) == (0, 0)
+    assert resolve_current(toc, rows, 0, true) == (0, 0)
     // Install (row 10) holds 1 overlay row; Linux (row 20) is current once top + 1 + slack reaches it.
-    assert resolve_current(toc, rows, 17) == (1, 1)
-    assert resolve_current(toc, rows, 18) == (2, 2)
+    assert resolve_current(toc, rows, 17, true) == (1, 1)
+    assert resolve_current(toc, rows, 18, true) == (2, 2)
     // Title and Install are above the viewport; Linux itself is still in view.
-    assert sticky_rows(toc, rows, 2, 18, 2, 9) == [0, 1]
+    assert sticky_rows(toc, rows, 2, 18, 2, 9, true) == [0, 1]
     // Once Linux scrolls off, it joins the stack.
-    assert sticky_rows(toc, rows, 2, 25, 2, 9) == [0, 1, 2]
+    assert sticky_rows(toc, rows, 2, 25, 2, 9, true) == [0, 1, 2]
 }
 
 test "a document without an H1 gets the file-label row" {
     let toc = outline("## A\n\n### B\n")
     let rows: Vec<u64> = [0, 10]
-    assert offset_for(toc, 1) == 2
-    assert sticky_rows(toc, rows, 1, 12, 2, 9) == [NO_HEADING, 0, 1]
-    assert sticky_rows(toc, rows, 0, 0, 0, 9).is_empty()
+    assert offset_for(toc, 1, false) == 2
+    assert sticky_rows(toc, rows, 1, 12, 2, 9, false) == [NO_HEADING, 0, 1]
+    assert sticky_rows(toc, rows, 0, 0, 0, 9, false).is_empty()
 }
 
-test "sidebar width fits visible rows within 16 and 40 percent" {
+test "sidebar width fits visible rows, pill caps included, within 16 and 40 percent" {
     let toc = sample_toc()
-    assert toc_width(toc, [true, true, true, true], 100) == 18
-    assert toc_width(toc, [true, false, true, true], 100) == 18
-    assert toc_width(outline("# A\n"), [true], 100) == 16
+    // "Install ▐npm▌" is 13 columns, after a 2-column indent and the marker.
+    assert toc_width(toc, [0, 1, 2, 3], 100) == 20
+    assert toc_width(toc, [0, 3], 100) == 16
+    assert toc_width(outline("# A\n"), [0], 100) == 16
     let wide = outline("# A heading that is far too long for any sidebar\n")
-    assert toc_width(wide, [true], 100) == 40
+    assert toc_width(wide, [0], 100) == 40
+}
+
+test "heading parts keep inline code as a pill and cache the depth" {
+    let toc = sample_toc()
+    assert toc[1].parts.len() == 4
+    assert toc[1].parts[2].text == "npm"
+    assert toc[1].parts[2].pen.bg == RGB_CODESPAN_BG
+    assert toc[1].parts[1].text == PILL_LEFT
+    assert toc[2].depth == 2
 }

@@ -1,0 +1,43 @@
+namespace bviewmd
+
+/// No color: the terminal's default foreground or background. Real colors are 24-bit RGB.
+pub const NO_INK: u32 = 0xffffffffu32
+
+pub const RGB_FG: u32 = 0xd4d4d4u32
+pub const RGB_FG_BRIGHT: u32 = 0xe5e5e5u32
+pub const RGB_MUTED: u32 = 0x9d9d9du32
+pub const RGB_RED: u32 = 0xf14c4cu32
+pub const RGB_GREEN: u32 = 0x23d18bu32
+pub const RGB_YELLOW: u32 = 0xf5f543u32
+pub const RGB_HEADING: u32 = 0x11a8cdu32
+pub const RGB_H1_BG: u32 = 0x2472c8u32
+pub const RGB_H1_FG: u32 = 0x000000u32
+pub const RGB_CODESPAN_BG: u32 = 0x3c3c3cu32
+pub const RGB_CODESPAN_FG: u32 = 0xce9178u32
+pub const RGB_KBD_BG: u32 = 0x3a3a3au32
+pub const RGB_LINK: u32 = 0x2472c8u32
+pub const RGB_NAV_LINK: u32 = 0x23d18bu32
+pub const RGB_QUOTE_PIPE: u32 = 0xd4d4d4u32
+pub const RGB_BORDER: u32 = 0x666666u32
+pub const RGB_STICKY_BG: u32 = 0x2d2d2du32
+pub const RGB_TOC_FOCUS_BG: u32 = 0x264f78u32
+pub const RGB_SCROLL_THUMB: u32 = 0x585858u32
+pub const RGB_SCROLL_TRACK: u32 = 0x252527u32
+pub const RGB_MATCH_BG: u32 = 0xf5f543u32
+pub const RGB_MATCH_FG: u32 = 0x000000u32
+pub const RGB_MATCH_CURRENT_BG: u32 = 0xf59e1fu32
+pub const RGB_SELECTION_BG: u32 = 0xd670d6u32
+
+/// Half-block caps around inline code and key caps: a half cell of padding each side.
+pub const PILL_LEFT: str = "▐"
+pub const PILL_RIGHT: str = "▌"
+
+/// VS Code Dark+ token colors, as viewmd uses.
+pub const RGB_SYN_KEYWORD: u32 = 0x569cd6u32
+pub const RGB_SYN_STRING: u32 = 0xce9178u32
+pub const RGB_SYN_COMMENT: u32 = 0x6a9955u32
+pub const RGB_SYN_NUMBER: u32 = 0xb5cea8u32
+pub const RGB_SYN_TYPE: u32 = 0x4ec9b0u32
+pub const RGB_SYN_FUNCTION: u32 = 0xdcdcaau32
+pub const RGB_SYN_VARIABLE: u32 = 0x9cdcfeu32
+pub const RGB_SYN_CONSTANT: u32 = 0x4fc1ffu32

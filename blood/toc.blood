@@ -5,27 +5,35 @@ pub const NO_HEADING: u64 = 18446744073709551615u64
 /// Slack rows below the fold that still count as "at the fold", matching viewmd.
 pub const PIN_TOP_OFFSET: u64 = 1
 /// Columns of a TOC row before its text: marker glyph and one space.
-priv const TOC_MARKER_W: u64 = 2
+pub const TOC_MARKER_W: u64 = 2
 /// Sidebar columns outside the widest row: 1 padding each side, 1 spare.
 priv const TOC_PADDING: u64 = 3
 priv const TOC_MIN_W: u64 = 16
 
-/// One heading in document order. `parent` is the nearest earlier heading of a lower level.
+/// One heading in document order. `parent` is the nearest earlier heading of a lower level;
+/// `depth` counts its ancestors. `parts` is the text styled as the TOC and the sticky rows show
+/// it: inline code and key caps as pills, `NO_INK` where the surface supplies the color.
 pub struct TocEntry {
     level: u64,
     text: str,
     parent: u64,
+    depth: u64 = 0,
+    parts: Vec<Run> = [],
 }
 
-/// Headings of `src` with plain text, in the same order `layout` records their rows.
+/// Headings of `src`, in the same order `layout` records their rows.
 pub fn outline(src: str) -> Vec<TocEntry> {
     let toc: Vec<TocEntry> = []
     md.parse_events(src, .Gfm) { batch, mut sc =>
         for ev in batch.events {
             if ev is .Heading { level, text } {
-                let s = ""
-                sc.parse(text.slice(batch.text)) { iev => push_plain(mut s, iev) }
-                toc.push(TocEntry { level, text: s, parent: parent_for(toc, level) })
+                let st = Inl { pens: [Pen {}] }
+                sc.parse(text.slice(batch.text)) { iev => on_toc_inline(mut st, iev) }
+                let plain = ""
+                for r in st.segs { if !is_pill_cap(r) { plain.push(r.text) } }
+                let parent = parent_for(toc, level)
+                let depth = if parent == NO_HEADING { 0 } else { toc[parent].depth + 1 }
+                toc.push(TocEntry { level, text: plain, parent, depth, parts: move st.segs })
             }
         }
     }
@@ -70,10 +78,10 @@ pub fn visible_entries(toc: Vec<TocEntry>, expanded: Vec<bool>) -> Vec<u64> {
 }
 
 /// Sidebar width: the widest visible row plus padding, at least 16 and at most 40% of `term_w`.
-pub fn toc_width(toc: Vec<TocEntry>, expanded: Vec<bool>, term_w: u64) -> u64 {
+pub fn toc_width(toc: Vec<TocEntry>, visible: Vec<u64>, term_w: u64) -> u64 {
     let widest: u64 = 0
-    for i in visible_entries(toc, expanded) {
-        widest = std.num.max(widest, toc_indent(toc[i].level) + TOC_MARKER_W + cols(toc[i].text))
+    for i in visible {
+        widest = std.num.max(widest, toc_indent(toc[i].level) + TOC_MARKER_W + runs_cols(toc[i].parts))
     }
     std.num.min(term_w * 2 / 5, std.num.max(TOC_MIN_W, widest + TOC_PADDING))
 }
@@ -84,9 +92,9 @@ pub fn toc_indent(level: u64) -> u64 {
 
 /// Rows the sticky overlay covers once `i` is current and in view: its ancestors, plus the
 /// file-label row when the document has no H1.
-pub fn offset_for(toc: Vec<TocEntry>, i: u64) -> u64 {
-    let n = chain(toc, i).len() - 1
-    if n > 0 && !has_h1(toc) { n + 1 } else { n }
+pub fn offset_for(toc: Vec<TocEntry>, i: u64, h1: bool) -> u64 {
+    let n = toc[i].depth
+    if n > 0 && !h1 { n + 1 } else { n }
 }
 
 /// Last heading whose row is at or above `fold` (plus slack), else the first heading.
@@ -98,12 +106,12 @@ pub fn near_top(rows: Vec<u64>, fold: u64) -> u64 {
 
 /// Current heading at scroll `top`. Heading and overlay height depend on each other, so this
 /// iterates to a fixed point and stops if an offset repeats (a shallow heading at a deep one's fold).
-pub fn resolve_current(toc: Vec<TocEntry>, rows: Vec<u64>, top: u64) -> (u64, u64) {
+pub fn resolve_current(toc: Vec<TocEntry>, rows: Vec<u64>, top: u64, h1: bool) -> (u64, u64) {
     if rows.is_empty() { return (NO_HEADING, 0) }
     let offset: u64 = 0
     let seen: Vec<u64> = []
     while true {
-        let next = offset_for(toc, near_top(rows, top + offset))
+        let next = offset_for(toc, near_top(rows, top + offset), h1)
         if next == offset || seen.contains(next) { break }
         seen.push(offset)
         offset = next
@@ -113,7 +121,7 @@ pub fn resolve_current(toc: Vec<TocEntry>, rows: Vec<u64>, top: u64) -> (u64, u6
 
 /// Sticky rows for `current`: its chain minus every heading in view below the overlay. A leading
 /// `NO_HEADING` is the file-label row of a document without an H1.
-pub fn sticky_rows(toc: Vec<TocEntry>, rows: Vec<u64>, current: u64, top: u64, offset: u64, height: u64) -> Vec<u64> {
+pub fn sticky_rows(toc: Vec<TocEntry>, rows: Vec<u64>, current: u64, top: u64, offset: u64, height: u64, h1: bool) -> Vec<u64> {
     let out: Vec<u64> = []
     if current == NO_HEADING { return out }
     let lo = first_at_or_after(rows, top + offset)
@@ -122,7 +130,7 @@ pub fn sticky_rows(toc: Vec<TocEntry>, rows: Vec<u64>, current: u64, top: u64, o
     let any_hidden = false
     for i in lineage { if i < lo || i >= hi { any_hidden = true } }
     if !any_hidden { return out }
-    if !has_h1(toc) { out.push(NO_HEADING) }
+    if !h1 { out.push(NO_HEADING) }
     for i in lineage {
         if i < lo || i >= hi { out.push(i) }
     }
@@ -140,6 +148,11 @@ priv fn first_at_or_after(rows: Vec<u64>, y: u64) -> u64 {
     lo
 }
 
+/// A half-block cap of a code or key-cap pill: drawn in the pill's background color.
+priv fn is_pill_cap(r: Run) -> bool {
+    (r.text == PILL_LEFT || r.text == PILL_RIGHT) && (r.pen.fg == RGB_CODESPAN_BG || r.pen.fg == RGB_KBD_BG)
+}
+
 priv fn parent_for(toc: Vec<TocEntry>, level: u64) -> u64 {
     let k = toc.len()
     while k > 0 {
@@ -149,10 +162,31 @@ priv fn parent_for(toc: Vec<TocEntry>, level: u64) -> u64 {
     NO_HEADING
 }
 
-priv fn push_plain(mut s: str, ev: md.Inline) {
+/// Heading text as viewmd's `MutedInline` shows it: links flattened, images by alt text, code
+/// and key caps as pills.
+priv fn on_toc_inline(mut st: Inl, ev: md.Inline) {
+    let top = st.pens[st.pens.len() - 1]
     match ev {
-        .Text { text } | .Code { text } | .Autolink { text, .. } => s.push(bytes_str(text)),
-        .Break { .. } => s.push(" "),
+        .Text { text } | .Autolink { text, .. } => st.segs.push(Run { text: bytes_str(text), pen: top }),
+        .Code { text } => push_pill(mut st.segs, bytes_str(text), Pen { fg: RGB_CODESPAN_FG, bg: RGB_CODESPAN_BG, ..top }, top),
+        .Html { text } => {
+            let t = bytes_str(text).lower()
+            if t == "<kbd>" || t == "</kbd>" { on_inline_html(mut st, t, top) }
+        },
+        .Open { tag } => st.pens.push(match tag {
+            .Strong => Pen { bold: true, ..top },
+            .Em => Pen { italic: true, ..top },
+            .Del => top,
+        }),
+        .Image { dest, .. } => {
+            st.img_dest = bytes_str(dest)
+            st.img_at = st.segs.len()
+        },
+        .EndImage => {
+            if st.segs.len() == st.img_at { st.segs.push(Run { text: st.img_dest.clone(), pen: top }) }
+        },
+        .Close { .. } => pen_pop(mut st.pens),
+        .Break { .. } => st.segs.push(Run { text: " ", pen: top }),
         _ => (),
     }
 }

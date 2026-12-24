@@ -1,13 +1,10 @@
 namespace bviewmd
 
-/// No color: the terminal's default foreground or background.
-pub const INK_DEFAULT: u8 = 255u8
-
-/// Text attributes and colors for one run. Colors are ANSI 0..=15 or `INK_DEFAULT`.
+/// Text attributes and colors for one run. Colors are 24-bit RGB or `NO_INK`.
 @derive(Copy, std.Eq, std.Show)
 pub struct Pen {
-    fg: u8 = INK_DEFAULT,
-    bg: u8 = INK_DEFAULT,
+    fg: u32 = NO_INK,
+    bg: u32 = NO_INK,
     bold: bool = false,
     dim: bool = false,
     italic: bool = false,
@@ -38,7 +35,7 @@ pub fn Doc.line_range(d: Doc, i: u64) -> (u64, u64) {
     (d.line_starts[i], d.line_starts[i + 1])
 }
 
-/// Plain text of row `i`, for tests.
+/// Plain text of row `i`.
 pub fn Doc.line_text(d: Doc, i: u64) -> str {
     let (from, to) = d.line_range(i)
     let s = ""
@@ -46,19 +43,27 @@ pub fn Doc.line_text(d: Doc, i: u64) -> str {
     s
 }
 
-/// Serializes the rows as SGR-styled text, one `\n` per row.
-pub fn Doc.to_ansi(d: Doc) -> str {
-    let out = std.bytes.Bytes.with_capacity(d.runs.len() * 16)
-    for i in 0..d.line_count() {
+/// Serializes the first `max_rows` rows as SGR-styled text, one `\n` per row. Trailing spaces and
+/// trailing blank rows are dropped, as viewmd's render mode does.
+pub fn Doc.to_ansi(d: Doc, max_rows: u64 = 18446744073709551615u64) -> str {
+    let n = d.line_count()
+    while n > 0 && d.line_text(n - 1).trim().is_empty() { n -= 1 }
+    n = std.num.min(n, max_rows)
+    let out = std.bytes.Bytes.with_capacity(d.runs.len() * 24)
+    for i in 0..n {
         let (from, to) = d.line_range(i)
+        // Trailing space runs (padding) are not printed.
+        let end = to
+        while end > from && d.runs[end - 1].text.trim_end().is_empty() { end -= 1 }
         let cur = Pen {}
-        for r in from..to {
+        for r in from..end {
             let run = d.runs[r]
+            let text = if r == end - 1 { run.text.trim_end().clone() } else { run.text.clone() }
             if run.pen != cur {
                 push_sgr(mut out, run.pen)
                 cur = run.pen
             }
-            out.push_str(run.text)
+            out.push_str(text)
         }
         if cur != (Pen {}) { out.push_str("\x1b[0m") }
         out.push_byte('\n')
@@ -73,18 +78,19 @@ priv fn push_sgr(mut out: std.bytes.Bytes, p: Pen) {
     if p.italic { out.push_str(";3") }
     if p.underline { out.push_str(";4") }
     if p.strike { out.push_str(";9") }
-    if p.fg != INK_DEFAULT {
-        out.push_byte(';')
-        out.push_u64(sgr_color(p.fg, 30, 90))
-    }
-    if p.bg != INK_DEFAULT {
-        out.push_byte(';')
-        out.push_u64(sgr_color(p.bg, 40, 100))
-    }
+    if p.fg != NO_INK { push_rgb(mut out, 38, p.fg) }
+    if p.bg != NO_INK { push_rgb(mut out, 48, p.bg) }
     out.push_byte('m')
 }
 
-priv fn sgr_color(idx: u8, base: u64, bright: u64) -> u64 {
-    let i = idx.to_u64()
-    if i < 8 { base + i } else { bright + i - 8 }
+priv fn push_rgb(mut out: std.bytes.Bytes, lead: u64, rgb: u32) {
+    let c = rgb.to_u64()
+    out.push_byte(';')
+    out.push_u64(lead)
+    out.push_str(";2;")
+    out.push_u64((c >> 16) & 0xff)
+    out.push_byte(';')
+    out.push_u64((c >> 8) & 0xff)
+    out.push_byte(';')
+    out.push_u64(c & 0xff)
 }

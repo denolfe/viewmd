@@ -6,41 +6,94 @@ priv fn rows(d: Doc) -> Vec<str> {
     out
 }
 
-test "wraps paragraphs without trailing blanks" {
-    let r = rows(layout("one two three four five six", 20))
-    assert r.len() == 2
-    assert r[0] == "  one two three four"
-    assert r[1] == "  five six"
+test "wraps paragraphs inside a 2-column inset on each side" {
+    // 18 columns: "one two three four" fits only as the last word, since a space follows it here.
+    assert rows(layout("one two three four", 22)) == ["  one two three four"]
+    assert rows(layout("one two three four five six", 22)) == ["  one two three", "  four five six"]
 }
 
-test "boxes code with its language label" {
+test "soft and hard breaks both end the row" {
+    let r = rows(layout("one\ntwo  \nthree", 40))
+    assert r == ["  one", "  two", "  three"]
+}
+
+test "a long word splits by character" {
+    let r = rows(layout("abcdefghijklmnopqrstuvwxyz", 24))
+    assert r == ["  abcdefghijklmnopqrst", "  uvwxyz"]
+}
+
+test "boxes code with its language label and wraps long lines" {
     let r = rows(layout("```ts\nconst x = 1\n```", 40))
     assert r[0] == "  ┌─ ts ──────────┐"
     assert r[2] == "  │  const x = 1  │"
     assert r[4] == "  └───────────────┘"
+    let w = rows(layout("```\n0123456789abcdefghij\n```", 20))
+    assert w[2] == "  │  0123456789  │"
+    assert w[3] == "  │  abcdefghij  │"
 }
 
-test "borders tables and pads to the widest cell" {
+test "borders tables, pads to the widest cell, and wraps cells with rules between rows" {
     let r = rows(layout("| a | bb |\n|---|---:|\n| 123 | 4 |", 40))
     assert r[0] == "  ┌─────┬────┐"
     assert r[1] == "  │ a   │ bb │"
     assert r[2] == "  ├─────┼────┤"
     assert r[3] == "  │ 123 │  4 │"
     assert r[4] == "  └─────┴────┘"
+    let w = rows(layout("| k | v |\n|---|---|\n| a | one two three |\n| b | x |", 24))
+    // 24 columns leave 20 inside the insets: 7 of chrome, so the columns shrink from 1 + 13 to 1 + 12.
+    assert w[3] == "  │ a │ one two      │"
+    assert w[4] == "  │   │ three        │"
+    assert w[5] == "  ├───┼──────────────┤"
+    assert w[6] == "  │ b │ x            │"
 }
 
-test "prefixes list items and quotes" {
-    let r = rows(layout("- a\n- b\n\n> q", 40))
-    assert r[0] == "  • a"
-    assert r[1] == "  • b"
-    assert r[3] == "  │ q"
+test "lists use viewmd markers, nest by two columns, and quotes use a pipe" {
+    let r = rows(layout("- a\n  - b\n- [x] done\n- [ ] open\n\n> q", 40))
+    assert r[0] == "  - a"
+    assert r[1] == "      - b"
+    assert r[2] == "  [✓] done"
+    assert r[3] == "  [ ] open"
+    assert r[5] == "  ▌ q"
 }
 
-test "highlights keywords and serializes SGR" {
+test "H1 is a pill below a blank row; rules span the column" {
+    let d = layout("# Title\n\ntext\n\n---", 30)
+    let r = rows(d)
+    assert r[0] == ""
+    assert r[1] == "   Title "
+    assert d.heading_rows == [1]
+    assert r[5] == "─".repeat(30)
+}
+
+test "inline code and kbd are pills; images are labeled links" {
+    let r = rows(layout("a `b` <kbd>C</kbd>\n\n![alt](x.png) ![](y.png)", 40))
+    assert r[0] == "  a ▐b▌ ▐C▌"
+    assert r[2] == "  [Image: alt → x.png] [Image: y.png]"
+}
+
+test "highlights keywords in Dark+ colors and serializes 24-bit SGR" {
     let d = layout("```ts\nconst x = 1\n```", 40)
     let (from, to) = d.line_range(2)
     let found = false
-    for k in from..to { if d.runs[k].text == "const" && d.runs[k].pen.fg == 5 { found = true } }
+    for k in from..to { if d.runs[k].text == "const" && d.runs[k].pen.fg == RGB_SYN_KEYWORD { found = true } }
     assert found
-    assert d.to_ansi().contains("\x1b[0;35mconst")
+    assert d.to_ansi().contains("\x1b[0;38;2;86;156;214mconst")
+}
+
+test "untagged code is highlighted by a guessed language" {
+    assert detect_lang("$ npm install") == "bash"
+    assert detect_lang("{\"a\": 1}") == "json"
+    assert detect_lang("def f(x):\n    return x\n") == "python"
+    assert detect_lang("fn main() {\n}\n") == "rust"
+    assert detect_lang("fn f() void {\n}\n") == ""
+    assert detect_lang("#!/usr/bin/env -S node\n") == "javascript"
+    assert detect_lang("package main\n") == "go"
+    assert detect_lang("[a]\nb = 1\n") == "toml"
+    assert detect_lang("tree\n├── a\n") == ""
+}
+
+test "render output caps rows and drops trailing blanks" {
+    let d = layout("a\n\nb\n\nc", 40)
+    assert d.to_ansi(2) == "  a\n\n"
+    assert d.to_ansi() == "  a\n\n  b\n\n  c\n"
 }

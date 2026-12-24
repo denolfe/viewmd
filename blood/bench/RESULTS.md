@@ -68,8 +68,8 @@ on every row, but the `j` ratio on `large` fell from ~10x to ~4x.
   `has_h1`, the visible TOC rows and the sidebar width. viewmd caches `hasH1` once per document
   (`createFold`) and the visible rows on `[toc, expanded]`, and it re-renders App only when the current or
   visible headings change, so its uncached width runs about once per section. To match:
-  1. Store `has_h1` when `outline` builds the TOC.
-  2. Store the visible rows and the sidebar width; recompute only when `expanded` or the terminal width changes.
+  1. Done: `has_h1` is stored per document, and each entry stores its depth.
+  2. Done: the visible rows, the sidebar width and the wrapped rows are recomputed only when `expanded` or the terminal width changes.
   3. Rerun `run.sh` and update the `j` rows above.
 - **Editor line position.** `e` opens the file without a line, because rows carry no source line. viewmd
   opens at the current heading.
