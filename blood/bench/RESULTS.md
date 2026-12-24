@@ -47,11 +47,12 @@ start was not rerun.
 
 1. bviewmd still does less work. It has no mermaid and no per-block box layout engine. Its highlighter is a
    line lexer (`pkg/syntax`, plus `lex.blood` for go, yaml, toml, html, css and zig), not a tree-sitter
-   parse. The ratios show the gap between the
-   two programs, not between the two languages.
+   parse. The ratios show the gap between the two programs, not between the two languages.
 2. viewmd `--render` stops at 2,000 rows (`RENDER_MAX_HEIGHT`). bviewmd prints all 11,699 rows of `large.md`.
 3. bviewmd draws only the rows in the viewport. viewmd mounts the whole document progressively.
-4. Interactive first paint for bviewmd is 22 to 32 ms, so it is mostly the terminal capability probe.
+4. Interactive first paint includes about 15 ms of harness spawn (expect, `sh`, exec): `/bin/echo` under
+   the same pty takes that long, and `/usr/bin/time` in `run.sh` adds about 2 ms. The capability probe
+   does not delay the paint. Only the time above that floor is bviewmd's.
 5. The burst test sends all keys at once. Both apps coalesce frames, so it measures input throughput, not per-key latency.
    Single bviewmd bursts vary by about ±50% between runs (for example 14 to 32 ms for `j` on `large`), so
    small changes between columns are noise.
@@ -96,6 +97,30 @@ On the render path, appending runs without copies, hand-off of the output buffer
 placing rows without joining them, and an ASCII fast path in code wrapping cut the `large` render from
 11.0 to 9.9 ms (-11%) and allocations by 9%. Output is byte-identical on 156 fixture renders. Per-key cost
 did not change; it is the next target.
+
+## First paint from a head layout
+
+The perf build still laid out the whole document before its first paint: 87% of startup on a large
+file. bviewmd now feeds the parser in growing chunks (4 KiB, then doubling) and paints once the closed
+blocks fill two screens. A message on the run loop's inbox then lays out the rest; input that arrives
+first finishes the layout before it acts. The parser holds back any block a later line could change, so
+the head rows equal the full layout's first rows (checked on every fixture at two widths). The first
+frame's scrollbar uses a row estimate from the share of source read.
+
+Timed with a plain pty harness (no `/usr/bin/time`), medians of 7 to 9 runs:
+
+| First paint                        | Spawn floor | Perf build | Head layout |
+| ---------------------------------- | ----------: | ---------: | ----------: |
+| README                             |      ~15 ms |    16.0 ms |     16.2 ms |
+| `large.md`                         |      ~15 ms |    23.8 ms |     17.0 ms |
+| 612k lines, 54k headings (in tmux) |           - |     0.53 s |      0.15 s |
+
+A noisy `run.sh` pass gave 24-25 ms for `large` (perf build: 31 ms). Limits:
+
+- A document whose first block is a long list gets no head, since the parser holds a list until it ends.
+  The same holds for content that waits on a reference defined later. Both lay out in full, as before.
+- On very large files, keys pressed in the ~0.4 s after the paint wait for the full layout.
+- The rest of the 612k-line startup is the file read, the TOC outline and the heading ids.
 
 ## Future improvements
 
