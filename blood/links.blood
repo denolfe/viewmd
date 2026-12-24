@@ -55,14 +55,21 @@ pub fn slugify(text: str) -> str {
 pub fn heading_ids(toc: Vec<TocEntry>) -> Vec<str> {
     let out: Vec<str> = []
     let seen = std.Set.new<str>()
+    // The next suffix to try per slug. Suffixes tried for a slug only rise and taken ids stay
+    // taken, so resuming here gives the ids a search from `-2` would.
+    let next = std.Map.new<str, u64>()
     for e in toc {
         let base = slugify(e.raw)
         if base.is_empty() { base = "section" }
         let id = base.clone()
-        let n: u64 = 2
-        while seen.contains(id) {
+        if seen.contains(id) {
+            let n = next.lookup(base) ?? 2
             id = "${base}-${n}"
-            n += 1
+            while seen.contains(id) {
+                n += 1
+                id = "${base}-${n}"
+            }
+            next.insert(base, n + 1)
         }
         seen.insert(id.clone())
         out.push(id)

@@ -27,6 +27,8 @@ test "heading ids slug the source text and number repeats" {
     assert slugify("Use `foo` -- now") == "use-foo----now"
     let toc = outline("# A\n\n## Setup\n\n## Setup\n\n## !!!\n\n## Setup")
     assert heading_ids(toc) == ["a", "setup", "setup-2", "section", "setup-3"]
+    let taken = outline("# A\n\n# A-2\n\n# A\n\n# A\n\n# A-2")
+    assert heading_ids(taken) == ["a", "a-2", "a-3", "a-4", "a-2-2"]
 }
 
 test "a document's directory resolves its links" {

@@ -94,17 +94,16 @@ pub fn Doc.to_ansi(d: Doc, max_rows: u64 = 18446744073709551615u64) -> str {
         let cur = Pen {}
         for r in from..end {
             let run = d.runs[r]
-            let text = if r == end - 1 { run.text.trim_end().clone() } else { run.text.clone() }
             if run.pen != cur {
                 push_sgr(mut out, run.pen)
                 cur = run.pen
             }
-            out.push_str(text)
+            if r == end - 1 { out.push_str(run.text.trim_end()) } else { out.push_str(run.text) }
         }
         if cur != (Pen {}) { out.push_str("\x1b[0m") }
         out.push_byte('\n')
     }
-    out.to_str() ?? ""
+    (move out).into_str() ?? ""
 }
 
 priv fn push_sgr(mut out: std.bytes.Bytes, p: Pen) {
@@ -122,11 +121,18 @@ priv fn push_sgr(mut out: std.bytes.Bytes, p: Pen) {
 priv fn push_rgb(mut out: std.bytes.Bytes, lead: u64, rgb: u32) {
     let c = rgb.to_u64()
     out.push_byte(';')
-    out.push_u64(lead)
+    push_dec(mut out, lead)
     out.push_str(";2;")
-    out.push_u64((c >> 16) & 0xff)
+    push_dec(mut out, (c >> 16) & 0xff)
     out.push_byte(';')
-    out.push_u64((c >> 8) & 0xff)
+    push_dec(mut out, (c >> 8) & 0xff)
     out.push_byte(';')
-    out.push_u64(c & 0xff)
+    push_dec(mut out, c & 0xff)
+}
+
+/// Writes `v` (0 to 255) in decimal, digit by digit.
+priv fn push_dec(mut out: std.bytes.Bytes, v: u64) {
+    if v >= 100 { out.push_byte((48u64 + v / 100).to_u8()) }
+    if v >= 10 { out.push_byte((48u64 + v / 10 % 10).to_u8()) }
+    out.push_byte((48u64 + v % 10).to_u8())
 }

@@ -106,6 +106,10 @@ priv struct Builder {
     end_margin: bool = false,
     syntax_spans: Vec<syntax.Span> = [],
     tok_spans: Vec<TokSpan> = [],
+    /// `row_cols` cache: on row `cols_row`, runs before `cols_upto` are `cols_sum` columns wide.
+    cols_row: u64 = 0xffffffffffffffff,
+    cols_upto: u64 = 0,
+    cols_sum: u64 = 0,
     heading_rows: Vec<u64> = [],
 }
 
@@ -343,14 +347,14 @@ priv fn lay_code(mut b: Builder, info: str, text: str) {
     let k = b.open_block(text.replace("\t", "  "), 0)
     for line in lines {
         let runs = b.highlight(mut lexer, mut lx, line)
-        for row in char_wrap(runs, inner) {
+        for row in move char_wrap(runs, inner) {
             b.start_row(PAD)
             b.push("│  ", border)
-            b.place(k, runs_text(row))
+            b.place_runs(k, row)
             let used: u64 = 0
-            for r in row {
+            for r in move row {
                 used += cols(r.text)
-                b.push(r.text.clone(), r.pen)
+                b.push(move r.text, r.pen)
             }
             b.push("${" ".repeat(inner - std.num.min(inner, used))}  │", border)
             b.end_row()
@@ -416,9 +420,12 @@ priv fn lay_table(mut b: Builder, tt: [u8], heads: [md.TableColumn], body_at: u6
             b.push("│", border)
             for c in 0..ncols {
                 let lines = wrapped[r * ncols + c]
-                let line: Vec<Run> = if li < lines.len() { lines[li].clone() } else { [] }
                 b.push(" ", Pen {})
-                b.push_cell(line, colw[c], heads[c].align, first_cell + r * ncols + c)
+                if li < lines.len() {
+                    b.push_cell(lines[li], colw[c], heads[c].align, first_cell + r * ncols + c)
+                } else {
+                    b.push_cell([], colw[c], heads[c].align, first_cell + r * ncols + c)
+                }
                 b.deco_at(pipes + c + 1, li, 1, 1)
                 b.push(" │", border)
             }
@@ -648,7 +655,7 @@ priv fn Builder.wrap(mut b: Builder, segs: Vec<Run>, left: u64, right: u64) {
 priv fn Builder.wrap_block(mut b: Builder, segs: Vec<Run>, left: u64, right: u64, skip: u64) {
     let marker = if b.has_lead { b.item_marker.clone() } else { "" }
     let k = b.open_block("${marker}${runs_text(segs)}", skip)
-    for line in wrap_runs(segs, b.avail(left, right), true, right > 0 || b.quote_para) {
+    for line in move wrap_runs(segs, b.avail(left, right), true, right > 0 || b.quote_para) {
         let lead = b.has_lead
         b.start_row(left)
         if lead && !marker.is_empty() {
@@ -658,8 +665,8 @@ priv fn Builder.wrap_block(mut b: Builder, segs: Vec<Run>, left: u64, right: u64
             b.blocks[k].pos = marker.len()
             b.blocks[k].lead = marker.len()
         }
-        b.place(k, runs_text(line))
-        for r in line { b.push(r.text.clone(), r.pen) }
+        b.place_runs(k, line)
+        for r in move line { b.push(move r.text, r.pen) }
         b.end_row()
     }
 }
@@ -682,6 +689,31 @@ priv fn Builder.place(mut b: Builder, k: u64, shown: str) {
     if !has_at(b.blocks[k].text, p, shown) { return }
     b.blocks[k].spans.push(Span { row, col, start: p, end: p + shown.len() })
     b.blocks[k].pos = p + shown.len()
+}
+
+/// `place` for a row given as runs, matched run by run so the row is never joined.
+priv fn Builder.place_runs(mut b: Builder, k: u64, line: Vec<Run>) {
+    let len: u64 = 0
+    for r in line { len += r.text.len() }
+    if len == 0 { return }
+    let row = b.line_starts.len() - 1
+    let col = b.row_cols(row)
+    let p = b.blocks[k].pos
+    let n = b.blocks[k].text.len()
+    while p < n && !runs_at(b.blocks[k].text, p, line) && is_space_char(b.blocks[k].text.byte(p)) { p += 1 }
+    if !runs_at(b.blocks[k].text, p, line) { return }
+    b.blocks[k].spans.push(Span { row, col, start: p, end: p + len })
+    b.blocks[k].pos = p + len
+}
+
+/// Whether the runs' texts, one after another, appear in `s` at `at`.
+priv fn runs_at(s: str, at: u64, line: Vec<Run>) -> bool {
+    let p = at
+    for r in line {
+        if !has_at(s, p, r.text) { return false }
+        p += r.text.len()
+    }
+    true
 }
 
 priv fn Builder.code_pad_row(mut b: Builder, fill: u64, border: Pen) {
@@ -887,8 +919,10 @@ priv fn split_chars(mut rows: Vec<Vec<Run>>, mut col: u64, text: str, pen: Pen, 
     let i: u64 = 0
     let from: u64 = 0
     while i < text.len() {
-        let n = char_len(text.byte(i))
-        let cw = cols(text[i..i + n].clone())
+        let c = text.byte(i)
+        let n = char_len(c)
+        // Printable ASCII is one column; anything else goes through the full width rules.
+        let cw = if c >= 0x20u8 && c < 0x7fu8 { 1 } else { cols(text[i..i + n].clone()) }
         if col + cw > w && col > 0 {
             push_run(mut rows[rows.len() - 1], text[from..i].clone(), pen)
             rows.push([])
@@ -1082,9 +1116,20 @@ priv fn place_pill_piece(mut w: Wrapper, left: Run, chunk: Vec<Run>, chunk_w: u6
     w.place_word(false)
 }
 
-/// Columns already on row `row`, the open one.
-priv fn Builder.row_cols(b: Builder, row: u64) -> u64 {
-    let col: u64 = 0
-    for i in b.line_starts[row]..b.runs.len() { col += cols(b.runs[i].text) }
-    col
+/// Columns already on row `row`, the open one. Only the last run can still grow (`push` merges
+/// into it), so the widths of the runs before it are summed once and kept.
+priv fn Builder.row_cols(mut b: Builder, row: u64) -> u64 {
+    let start = b.line_starts[row]
+    let n = b.runs.len()
+    if n <= start { return 0 }
+    if b.cols_row != row || b.cols_upto < start || b.cols_upto >= n {
+        b.cols_row = row
+        b.cols_upto = start
+        b.cols_sum = 0
+    }
+    while b.cols_upto + 1 < n {
+        b.cols_sum += cols(b.runs[b.cols_upto].text)
+        b.cols_upto += 1
+    }
+    b.cols_sum + cols(b.runs[n - 1].text)
 }
