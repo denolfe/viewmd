@@ -14,12 +14,15 @@ priv const TASK_DONE: str = "[✓] "
 priv const TASK_OPEN: str = "[ ] "
 priv const NBSP: str = "\u{a0}"
 
-/// Lays out GFM `src` into styled rows for a content column `width` wide.
 /// Lays out `src` at `width`. With `rows` > 0 it may stop early and return only the head: the
 /// rows of the blocks the parser closed once at least `rows` rows exist (`Doc.partial`). The
 /// parser holds back any block a later line could change, so the head matches a full layout.
-pub fn layout(src: str, width: u64, has_dir: bool = true, rows: u64 = 0) -> Doc {
+/// Diagrams may run past `width`: they fit to `breakout` columns, and one that cannot is cut at `clip`.
+/// Each limit is at least the one before it.
+pub fn layout(src: str, width: u64, has_dir: bool = true, rows: u64 = 0, breakout: u64 = 0, clip: u64 = 0) -> Doc {
     let b = Builder { width: std.num.max(width, 20), has_dir }
+    b.breakout = std.num.max(b.width, breakout)
+    b.clip = std.num.max(b.breakout, clip)
     let fm = split_frontmatter(src)
     let body = if fm.body > 0 { src[fm.body..src.len()].clone() } else { src.clone() }
     let front: Vec<FrontRow> = if fm.body > 0 { parse_frontmatter(fm.inner) } else { [] }
@@ -43,7 +46,7 @@ pub fn layout(src: str, width: u64, has_dir: bool = true, rows: u64 = 0) -> Doc 
     if !partial { stream.finish { batch, mut sc => lay_batch(mut b, batch, mut sc) } }
     // The head guesses the full height from the share of the source it read.
     let est_rows = if partial { (b.line_starts.len() - 1) * body.len() / fed } else { 0 }
-    Doc { runs: move b.runs, line_starts: move b.line_starts, heading_rows: move b.heading_rows, blocks: move b.blocks, hrefs: move b.hrefs, end_margin: b.end_margin, front: !front.is_empty(), partial, est_rows }
+    Doc { runs: move b.runs, line_starts: move b.line_starts, heading_rows: move b.heading_rows, blocks: move b.blocks, hrefs: move b.hrefs, end_margin: b.end_margin, front: !front.is_empty(), diagrams: b.diagrams, partial, est_rows }
 }
 
 /// Source bytes the head layout reads first; each further read doubles.
@@ -110,6 +113,10 @@ priv struct Frame {
 /// reserved at the right edge by enclosing containers.
 priv struct Builder {
     width: u64,
+    /// Columns a diagram fits to, and the column that cuts one too wide.
+    breakout: u64 = 0,
+    clip: u64 = 0,
+    diagrams: bool = false,
     has_dir: bool = true,
     runs: Vec<Run> = [],
     line_starts: Vec<u64> = [0],
@@ -233,7 +240,10 @@ priv fn lay_event(mut b: Builder, ev: md.Block, batch: md.Batch, mut sc: md.Inli
             b.push("─".repeat(b.avail(0, 0)), Pen { fg: RGB_BORDER })
             b.end_row()
         },
-        .Code { info, text } => lay_code(mut b, bytes_str(info.slice(batch.text)), bytes_str(text.slice(batch.text))),
+        .Code { info, text } => {
+            let (tag, code) = (bytes_str(info.slice(batch.text)), bytes_str(text.slice(batch.text)))
+            if !lay_diagram(mut b, tag, code) { lay_code(mut b, tag, code) }
+        },
         .Table { text, layout } => {
             lay_table(mut b, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body, mut sc)
             b.end_margin = true
@@ -339,6 +349,46 @@ priv fn lay_heading(mut b: Builder, level: u64, text: [u8], mut sc: md.Inlines) 
         for r in line { b.push(r.text.replace(NBSP, " "), r.pen) }
         b.end_row()
     }
+}
+
+/// A mermaid or DOT fence as a bare drawing; false when it is another fence or cannot be drawn.
+/// One too wide for the breakout columns is cut at the clip column.
+priv fn lay_diagram(mut b: Builder, info: str, text: str) -> bool {
+    let tag = first_word(info)
+    if !is_diagram_tag(tag) { return false }
+    // Only the left inset is certain: a drawing may run through the right one, as viewmd's does,
+    // when the container has already used the columns up.
+    let used = cols(b.cont) + PAD
+    let room = if b.breakout > used { b.breakout - used } else { 1 }
+    let .Some(rows) = draw_diagram(tag, text, std.num.min(room, b.breakout - 2 * PAD)) else { return false }
+    let clip = room + b.clip - b.breakout
+    b.diagrams = true
+    let source = ""
+    for i in 0..rows.len() {
+        if i > 0 { source.push("\n") }
+        source.push(runs_text(rows[i]))
+    }
+    let k = b.open_block(source, 0)
+    let at: u64 = 0
+    for row in rows {
+        b.start_row(PAD)
+        let r = b.line_starts.len() - 1
+        let col = b.row_cols(r)
+        let used: u64 = 0
+        let shown: u64 = 0
+        for run in row {
+            let (kept, w) = fit(run.text.clone(), clip - used)
+            let whole = kept.len() == run.text.len()
+            shown += kept.len()
+            used += w
+            b.push(kept, run.pen)
+            if !whole { break }
+        }
+        if shown > 0 { b.blocks[k].spans.push(Span { row: r, col, start: at, end: at + shown }) }
+        at += runs_text(row).len() + 1
+        b.end_row()
+    }
+    true
 }
 
 /// Bordered code box sized to its longest line and labeled with the fence language. Lines wider
@@ -1039,6 +1089,12 @@ priv fn fit(move s: str, max: u64) -> (str, u64) {
     let w = cols(s)
     if w <= max { return (s, w) }
     let end = s.len()
+    // Halving first keeps the steps below few on a line many times too wide.
+    loop {
+        let half = s.floor_char_boundary(end / 2)
+        if cols(s[0..half].clone()) <= max { break }
+        end = half
+    }
     while end > 0 && cols(s[0..end].clone()) > max { end = s.floor_char_boundary(end - 1) }
     let kept = s[0..end].clone()
     let kw = cols(kept)

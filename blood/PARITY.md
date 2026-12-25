@@ -59,6 +59,11 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
   the scroll restored; the trail row atop the overlay folds to `first › … › back › current` when
   too wide. `e` opens the document on screen at the current heading's source line, with viewmd's
   per-editor syntax, quoted command tokens and its `command not found` check.
+- Diagrams (17a, 17b, 18): `mermaid`, `dot` and `graphviz` fences draw as viewmd does, with the same
+  boxes, routes, colors and fit to width. `diagram/` ports the layout of `beautiful-mermaid`, since
+  `pkg/mermaid` covers flowcharts only and lays them out differently. Flowchart, state, sequence,
+  class and ER diagrams draw; other types (`gantt`, `pie`, `xychart-beta`) and DOT records, ports and
+  HTML labels show their source, as in viewmd. With the TOC hidden a diagram may use the whole column.
 
 ## Deliberate differences
 
@@ -89,16 +94,18 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
 - A tab-indented code line is as wide as it is drawn (a tab is two columns). viewmd sizes the box
   with a tab as one column, so its widest tab-indented lines wrap their last characters.
 - In an `html` fence, a bare `<` in text is text. tree-sitter-html reads `a < b` as a tag.
+- Diagram bugs not copied. viewmd (`beautiful-mermaid`) loses nodes in `A-->B` without spaces, draws
+  a box for a `linkStyle` line, swaps `v` and `^` in the labels of bottom-up charts, and drops ER
+  `}o` links, class `--|>` links and messages from actors named like a keyword (`parent->>child`).
+- More mermaid syntax draws: `-- text -->` labels, long arrows (`---->`), `graph TD;`, quoted text
+  with brackets in it, and ids with non-ASCII letters. Quotes around text and the slashes of
+  `[/x/]` do not show. A DOT cluster with no label has no title; viewmd shows its made-up id.
+- Wide characters take two cells in a diagram, so boxes line up. viewmd counts them as one.
+- An empty diagram shows its source; viewmd shows blank rows.
+- When the width changes (`t`, seam drag, resize), the current heading stays at its place on screen.
+  viewmd keeps the row number, so the text moves when diagrams or paragraphs change height.
 
 ## Outstanding
-
-### Rendering
-
-| #   | Item                | viewmd behavior                                                                                                              | Size | Blood support                                                                                                                  |
-| --- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ---- | ------------------------------------------------------------------------------------------------------------------------------ |
-| 17a | Mermaid flowcharts  | `graph` / `flowchart` fences drawn as ASCII, colored by node, fit to width                                                   | L    | `pkg/mermaid` parses and lays out flowcharts (Sugiyama) into a `Scene`, but exports SVG only; needs a Scene-to-cell rasterizer |
-| 17b | Other mermaid types | `sequenceDiagram`, `stateDiagram-v2`, `classDiagram`, `erDiagram`, `gantt`, `pie`, `xychart-beta` (all in `test/mermaid.md`) | XL   | None; `pkg/mermaid` covers flowcharts only                                                                                     |
-| 18  | Graphviz            | `dot` / `digraph` fences converted to mermaid (`dot-to-mermaid.ts`)                                                          | M    | Depends on 17a                                                                                                                 |
 
 ### Mouse
 
@@ -125,5 +132,4 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
 4. Mouse: done (37 left).
 5. Links: done (38 left).
 6. Highlighting: done.
-7. Diagrams: 17a and 18 (rasterize `pkg/mermaid`'s Scene), then 17b. 17b is the highest risk; do a
-   throwaway spike on one type (sequence) first to size it.
+7. Diagrams: done.

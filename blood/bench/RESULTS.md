@@ -45,8 +45,8 @@ start was not rerun.
 
 ## Caveats
 
-1. bviewmd still does less work. It has no mermaid and no per-block box layout engine. Its highlighter is a
-   line lexer (`pkg/syntax`, plus `lex.blood` for go, yaml, toml, html, css and zig), not a tree-sitter
+1. bviewmd still does less work. It has no per-block box layout engine. Its highlighter is a line
+   lexer (`pkg/syntax`, plus `lex.blood` for go, yaml, toml, html, css and zig), not a tree-sitter
    parse. The ratios show the gap between the two programs, not between the two languages.
 2. viewmd `--render` stops at 2,000 rows (`RENDER_MAX_HEIGHT`). bviewmd prints all 11,699 rows of `large.md`.
 3. bviewmd draws only the rows in the viewport. viewmd mounts the whole document progressively.
@@ -121,6 +121,19 @@ A noisy `run.sh` pass gave 24-25 ms for `large` (perf build: 31 ms). Limits:
   The same holds for content that waits on a reference defined later. Both lay out in full, as before.
 - On very large files, keys pressed in the ~0.4 s after the paint wait for the full layout.
 - The rest of the 612k-line startup is the file read, the TOC outline and the heading ids.
+
+## Diagrams
+
+`--render` with hyperfine, 20 runs, each program as a compiled binary:
+
+| File                    |  viewmd | bviewmd |
+| ----------------------- | ------: | ------: |
+| `test/mermaid.md`       |  191 ms |  4.1 ms |
+| `test/graph-digraph.md` |  194 ms |  5.9 ms |
+
+README, which has no diagram, takes the same time as before (best of 40 runs including spawn: 7.9 ms
+against 8.3 ms). The binary grows from 2.44 to 2.58 MiB. A flowchart of 1,500 separate pairs renders in
+20 ms, and one with 300 nested subgraphs in 90 ms.
 
 ## Future improvements
 

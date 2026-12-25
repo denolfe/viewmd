@@ -1,0 +1,187 @@
+namespace bviewmd
+
+/// How many rows of one entity a relation may touch.
+@derive(Copy, std.Eq)
+priv enum Card { One, ZeroOne, Many, ZeroMany }
+
+priv struct ErRel {
+    a: u64,
+    b: u64,
+    card_a: Card,
+    card_b: Card,
+    solid: bool,
+    label: Vec<u32>,
+}
+
+priv struct ErGraph {
+    ids: Map<str, u64>,
+    names: Vec<Vec<u32>> = [],
+    attrs: Vec<Vec<Vec<u32>>> = [],
+    rels: Vec<ErRel> = [],
+}
+
+priv fn parse_er(lines: Vec<str>) -> ErGraph {
+    let g = ErGraph { ids: Map.new<str, u64>() }
+    let body = NO_CLASS
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if body != NO_CLASS {
+            if line == "}" { body = NO_CLASS } else { er_attribute(mut g, body, line) }
+            continue
+        }
+        let name = (if line.ends_with("{") { line[0..line.len() - 1] } else { "" }).trim().clone()
+        if !name.is_empty() && token_end(name, 0) == name.len() { body = g.entity(name) } else { er_relation(mut g, line) }
+    }
+    g
+}
+
+priv fn ErGraph.entity(mut g: ErGraph, id: str) -> u64 {
+    let k = g.ids.lookup(id) ?? NO_CLASS
+    if k != NO_CLASS { return k }
+    g.ids.insert(id.clone(), g.names.len())
+    g.names.push(cells_of(id))
+    g.attrs.push([])
+    g.names.len() - 1
+}
+
+/// `type name PK "comment"`, shown as `PK type name`; the key column stays blank without a key.
+priv fn er_attribute(mut g: ErGraph, k: u64, line: str) {
+    let kind_end = token_end(line, 0)
+    let name_at = past_space(line, kind_end)
+    let name_end = token_end(line, name_at)
+    if name_end == name_at { return }
+    let keys = ""
+    let i = skip_quoted(line, past_space(line, name_end))
+    while i < line.len() {
+        let e = token_end(line, i)
+        let word = ascii_lower(line[i..e].clone())
+        let key = if word == "pk" { "PK" } else if word == "fk" { "FK" } else if word == "uk" { "UK" } else { "" }
+        if !key.is_empty() {
+            if !keys.is_empty() { keys.push(",") }
+            keys.push(key)
+        }
+        i = skip_quoted(line, past_space(line, e))
+    }
+    g.attrs[k].push(cells_of("${if keys.is_empty() { "  " } else { keys }} ${line[0..kind_end]} ${line[name_at..name_end]}"))
+}
+
+/// `A ||--o{ B : label`
+priv fn er_relation(mut g: ErGraph, line: str) {
+    let a_end = token_end(line, 0)
+    let at = past_space(line, a_end)
+    let link_end = token_end(line, at)
+    let b_at = past_space(line, link_end)
+    let b_end = b_at
+    while b_end < line.len() && line.byte(b_end) != ':' && !is_space_char(line.byte(b_end)) { b_end += 1 }
+    let colon = past_space(line, b_end)
+    if b_end == b_at || byte_at(line, colon) != ':' || colon + 1 >= line.len() { return }
+    let link = line[at..link_end].clone()
+    if link.len() != 6 { return }
+    let solid = starts_at(link, 2, "--")
+    if !solid && !starts_at(link, 2, "..") { return }
+    let .Some(card_a) = er_card(link.byte(0), link.byte(1)) else { return }
+    let .Some(card_b) = er_card(link.byte(4), link.byte(5)) else { return }
+    let a = g.entity(line[0..a_end].clone())
+    let b = g.entity(line[b_at..b_end].clone())
+    g.rels.push(ErRel { a, b, card_a, card_b, solid, label: cells_of(line[colon + 1..line.len()].trim()) })
+}
+
+/// Reads one end of a link, written either way round: `|o` and `o|` are the same.
+priv fn er_card(p: u8, q: u8) -> Option<Card> {
+    let bar = p == '|' || q == '|'
+    let ring = p == 'o' || q == 'o'
+    let fork = p == '{' || q == '{' || p == '}' || q == '}'
+    if p == '|' && q == '|' { return .Some(.One) }
+    if ring && bar { return .Some(.ZeroOne) }
+    if fork && bar { return .Some(.Many) }
+    if fork && ring { return .Some(.ZeroMany) }
+    .None
+}
+
+// ---- Drawing
+
+priv const ER_GAP_X: i64 = 6
+priv const ER_GAP_Y: i64 = 4
+
+/// Draws an entity diagram as beautiful-mermaid does: boxes in a near-square grid. `None` when
+/// it has no entities.
+pub fn draw_er(lines: Vec<str>) -> Option<Canvas> {
+    let g = parse_er(lines)
+    let n = g.names.len()
+    if n == 0 { return .None }
+    let per_row: u64 = 2
+    while per_row * per_row < n { per_row += 1 }
+    let secs: Vec<Vec<Vec<Vec<u32>>>> = []
+    let slots: Vec<Slot> = []
+    let (x, y, tall): (i64, i64, i64) = (0, 0, 0)
+    for k in 0..n {
+        secs.push(if g.attrs[k].is_empty() { [[g.names[k].clone()]] } else { [[g.names[k].clone()], g.attrs[k].clone()] })
+        let (w, h) = sections_size(secs[k])
+        if k > 0 && k % per_row == 0 {
+            y += tall + ER_GAP_Y
+            x = 0
+            tall = 0
+        }
+        slots.push(Slot { x, y, w, h })
+        x += w + ER_GAP_X
+        tall = std.num.max(tall, h)
+    }
+    let (w, h) = slots_extent(slots)
+    let c = Canvas.new(w, h)
+    for k in 0..n { c.sections(slots[k].x, slots[k].y, secs[k]) }
+    for r in g.rels { er_line(mut c, slots, r, w) }
+    if c.bad { .None } else { .Some(c) }
+}
+
+priv fn er_line(mut c: Canvas, slots: Vec<Slot>, r: ErRel, w: i64) {
+    let (a, b) = (slots[r.a], slots[r.b])
+    let (ay, by) = (a.y + a.h / 2, b.y + b.h / 2)
+    let apart = if ay > by { ay - by } else { by - ay }
+    if apart < std.num.max(a.h, b.h) {
+        if a.mid() < b.mid() { er_beside(mut c, a, b, r.card_a, r.card_b, r, w) } else { er_beside(mut c, b, a, r.card_b, r.card_a, r, w) }
+    } else if ay < by {
+        er_below(mut c, a, b, r.card_a, r.card_b, r, w)
+    } else {
+        er_below(mut c, b, a, r.card_b, r.card_a, r, w)
+    }
+}
+
+/// A relation between boxes in one row, its label just above the line.
+priv fn er_beside(mut c: Canvas, l: Slot, r: Slot, card_l: Card, card_r: Card, rel: ErRel, w: i64) {
+    let (x0, x1) = (l.x + l.w, r.x - 1)
+    let y = l.y + l.h / 2
+    c.hline(x0, x1 + 1, y, if rel.solid { LINE_H } else { DASH_H })
+    c.put(x0, y, er_foot(card_l), 0, w)
+    let foot = er_foot(card_r)
+    c.put(x1 - foot.len().to_i64() + 1, y, foot, 0, w)
+    c.put(std.num.max(x0, (x0 + x1) / 2 - rel.label.len().to_i64() / 2), y - 1, rel.label, x0, x1 + 1)
+}
+
+/// A relation between rows, bent halfway, its label right of the upper part.
+priv fn er_below(mut c: Canvas, up: Slot, low: Slot, card_u: Card, card_l: Card, rel: ErRel, w: i64) {
+    let line = if rel.solid { LINE_V } else { DASH_V }
+    let (y0, y1) = (up.y + up.h, low.y - 1)
+    let (ux, lx) = (up.mid(), low.mid())
+    let mid = (y0 + y1) / 2
+    c.vline(ux, y0, y1 + 1, line)
+    if ux != lx {
+        c.hline(std.num.min(ux, lx), std.num.max(ux, lx) + 1, mid, if rel.solid { LINE_H } else { DASH_H })
+        c.vline(lx, mid + 1, y1 + 1, line)
+    }
+    let foot = er_foot(card_u)
+    c.put(ux - foot.len().to_i64() / 2, y0, foot, 0, w)
+    foot = er_foot(card_l)
+    c.put(lx - foot.len().to_i64() / 2, y1, foot, 0, w)
+    let n = rel.label.len().to_i64()
+    c.grow(ux + 2 + n + 1, mid + 2)
+    c.put(ux + 2, mid, rel.label, 0, c.w)
+}
+
+priv fn er_foot(card: Card) -> Vec<u32> {
+    match card {
+        .One => [0x2551u32],
+        .ZeroOne => [0x6fu32, 0x2551u32],
+        .Many => [0x255fu32],
+        .ZeroMany => [0x6fu32, 0x255fu32],
+    }
+}

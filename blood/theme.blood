@@ -45,3 +45,9 @@ pub const RGB_SYN_VARIABLE: u32 = 0x9cdcfeu32
 pub const RGB_SYN_CONSTANT: u32 = 0x4fc1ffu32
 pub const RGB_SYN_SPECIAL: u32 = 0xd7ba7du32
 pub const RGB_SYN_LABEL: u32 = 0xc8c8c8u32
+
+/// Diagram boxes take these hues in turn. Lines recede so the boxes carry the color, and
+/// arrowheads are brighter than lines so the direction reads.
+pub const DIAGRAM_HUES: [u32; 5] = [0x11a8cdu32, 0x23d18bu32, 0xbc3fbcu32, 0xce9178u32, 0x2472c8u32]
+pub const RGB_DIAGRAM_LINE: u32 = 0x666666u32
+pub const RGB_DIAGRAM_ARROW: u32 = 0x9d9d9du32

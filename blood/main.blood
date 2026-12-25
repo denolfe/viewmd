@@ -96,7 +96,8 @@ pub fn main() -> u8 {
         if a.render || !std.sys.Stdio.is_tty(1) {
             let fzf_lines = std.sys.Env.var("FZF_PREVIEW_LINES") ?? ""
             let cap = resolve_max_lines(a.max_lines, fzf_lines, config.max_lines)
-            let doc = layout(src, std.num.min(content_max, render_width()), !a.path.is_empty())
+            let term_w = render_width()
+            let doc = layout(src, std.num.min(content_max, term_w), !a.path.is_empty(), 0, 0, term_w)
             let out = if cap > 0 { doc.to_ansi(cap) } else { doc.to_ansi() }
             return print_out(out)
         }

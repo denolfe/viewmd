@@ -34,6 +34,8 @@ pub struct Viewer {
     /// `doc` is a head layout and the run loop has not yet been asked to finish it.
     head_pending: bool = false,
     width: u64 = 0,
+    /// Columns of the viewer, which diagrams may fill; wider than `width` once the TOC is hidden.
+    breakout: u64 = 0,
     content_max: u64 = CONTENT_MAX,
     height: u64 = 0,
     top: u64 = 0,
@@ -192,7 +194,7 @@ priv fn Viewer.swap_in(mut s: Viewer, move src: str, path: str, label: str) {
     s.toc_fit_w = 0
     s.sel_marks.clear()
     s.dragging = false
-    if s.width > 0 { s.doc = layout(s.src, s.width, !s.path.is_empty()) }
+    if s.width > 0 { s.doc = layout(s.src, s.width, !s.path.is_empty(), 0, s.breakout, s.breakout + 1) }
 }
 
 priv fn Viewer.jump_to_id(mut s: Viewer, id: str) -> tui.Action {
@@ -269,10 +271,15 @@ pub fn draw(mut s: Viewer, mut v: tui.View<u8>) {
     let cap = if has_toc && !shown { max + s.toc_w } else { max }
     let column = if term_w > toc_w + VIEWER_OVERHEAD { term_w - toc_w - VIEWER_OVERHEAD } else { 1 }
     let content_w = std.num.min(cap, column)
-    if content_w != s.width {
+    // With no sidebar beside it, the viewer takes the whole column; prose stays at `content_w`.
+    // The column beside the scrollbar is blank unless an overflowing diagram reaches it.
+    let view_w = if shown { content_w } else { column }
+    let refit = view_w != s.breakout && s.doc.diagrams
+    s.breakout = view_w
+    if content_w != s.width || refit {
         // A first paint from the top needs only the rows on screen; the run loop finishes the rest.
         if s.width == 0 && s.top == 0 && s.pinned == NO_HEADING && !s.search_on {
-            s.doc = layout(s.src, content_w, !s.path.is_empty(), HEAD_SCREENS * s.height)
+            s.doc = layout(s.src, content_w, !s.path.is_empty(), HEAD_SCREENS * s.height, view_w, view_w + 1)
             s.width = content_w
             s.head_pending = s.doc.partial
         } else {
@@ -287,15 +294,15 @@ pub fn draw(mut s: Viewer, mut v: tui.View<u8>) {
     let help_lines = if s.help { help_columns(term_w) } else { [] }
     let help_h = if s.help { std.num.min(help_height(help_lines), s.height) } else { 0 }
     let main_h = s.height - help_h
-    s.hit_w = content_w + 1
+    s.hit_w = view_w + 1
     s.hit_main_h = main_h
     s.hit_sticky = sticky.clone()
     s.hit_toc = shown
     s.hit_term_w = term_w
     v.col(tui.Box.fill()) { mut v =>
         v.row(tui.Box { width: tui.Sizing.fill(), height: tui.Sizing.fixed(main_h.to_u16()) }) { mut v =>
-            v.col(tui.Box { width: tui.Sizing.fixed((content_w + 1).to_u16()), height: tui.Sizing.fill() }) { mut v =>
-                draw_content(s, mut v, sticky, main_h, content_w + 1)
+            v.col(tui.Box { width: tui.Sizing.fixed((view_w + 1).to_u16()), height: tui.Sizing.fill() }) { mut v =>
+                draw_content(s, mut v, sticky, main_h, view_w + 1)
             }
             v.col(tui.Box { width: tui.Sizing.fixed(1), height: tui.Sizing.fill() }) { mut v =>
                 // The thumb sizes by the real content: the scroll height less the tail.
@@ -669,7 +676,7 @@ pub fn Viewer.finish_layout(mut s: Viewer) -> tui.Action {
 priv fn Viewer.relayout(mut s: Viewer, w: u64) {
     let (cur, _) = s.current()
     let old_row = if cur != NO_HEADING { s.doc.heading_rows[cur] } else { 0 }
-    s.doc = layout(s.src, w, !s.path.is_empty())
+    s.doc = layout(s.src, w, !s.path.is_empty(), 0, s.breakout, s.breakout + 1)
     s.width = w
     if s.search_on { s.refresh_search(s.index) }
     s.sel_marks.clear()

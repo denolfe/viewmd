@@ -34,6 +34,8 @@ pub struct Doc {
     end_margin: bool = false,
     /// A frontmatter table leads the document. viewmd tracks it as the first heading.
     front: bool = false,
+    /// Holds a drawn diagram, whose size depends on the breakout width.
+    diagrams: bool = false,
     /// Only the first rows are laid out (`layout` with `rows`); a full layout must follow.
     partial: bool = false,
     /// While `partial`: the estimated row count of the full layout.

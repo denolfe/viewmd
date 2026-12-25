@@ -1,0 +1,332 @@
+namespace bviewmd
+
+@derive(Copy, std.Eq)
+priv enum RelKind { Inherit, Compose, Aggregate, Associate }
+
+/// A line between two classes. `at_to` puts its marker at the second one.
+priv struct ClassRel {
+    from: u64,
+    to: u64,
+    kind: RelKind,
+    dashed: bool,
+    at_to: bool,
+    label: str,
+}
+
+priv struct ClassBox {
+    label: str,
+    note: str = "",
+    attrs: Vec<Vec<u32>> = [],
+    methods: Vec<Vec<u32>> = [],
+}
+
+priv struct ClassGraph {
+    ids: Map<str, u64>,
+    boxes: Vec<ClassBox> = [],
+    rels: Vec<ClassRel> = [],
+}
+
+/// A placed box: its corner and size.
+@derive(Copy)
+pub struct Slot {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+pub fn Slot.mid(s: Slot) -> i64 { s.x + s.w / 2 }
+
+priv const NO_CLASS: u64 = 0xffffffffffffffff
+
+priv fn parse_class(lines: Vec<str>) -> ClassGraph {
+    let g = ClassGraph { ids: Map.new<str, u64>() }
+    // The class whose `{ … }` body the current line is in.
+    let body = NO_CLASS
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if body == NO_CLASS {
+            body = class_line(mut g, line)
+        } else if line == "}" {
+            body = NO_CLASS
+        } else if line.starts_with("<<") && line.ends_with(">>") {
+            g.boxes[body].note = line.clone()
+        } else {
+            g.member(body, line)
+        }
+    }
+    g
+}
+
+/// Reads one line outside a class body. Returns the class whose body it opens, if any.
+priv fn class_line(mut g: ClassGraph, line: str) -> u64 {
+    if after_keyword(line, "namespace", false) > 0 { return NO_CLASS }
+    let at = after_keyword(line, "class", false)
+    if at > 0 { return class_decl(mut g, line[at..line.len()]) }
+    // `Name : member`, unless what follows the colon is a relation.
+    let e: u64 = 0
+    while e < line.len() && line.byte(e) != ':' && !is_space_char(line.byte(e)) { e += 1 }
+    let colon = past_space(line, e)
+    if e > 0 && byte_at(line, colon) == ':' && colon + 1 < line.len() {
+        let rest = line[colon + 1..line.len()].trim().clone()
+        if !rest.contains("--") && !rest.contains("..>") && !rest.contains("..|>") {
+            let k = g.box_of(line[0..e].clone())
+            g.member(k, rest)
+            return NO_CLASS
+        }
+    }
+    class_relation(mut g, line)
+    NO_CLASS
+}
+
+/// `Name`, `Name~T~`, either with `{` opening a body, or `Name { <<note>> }`.
+priv fn class_decl(mut g: ClassGraph, rest: str) -> u64 {
+    let brace = find_at(rest, 0, "{")
+    let head = (if brace < rest.len() { rest[0..brace] } else { rest[0..rest.len()] }).trim().clone()
+    let tilde = find_at(head, 1, "~")
+    let id = head.clone()
+    let label = head.clone()
+    if tilde < head.len() && head.ends_with("~") && tilde + 2 < head.len() {
+        id = head[0..tilde].trim().clone()
+        label = "${id}<${head[tilde + 1..head.len() - 1].trim()}>"
+    }
+    if id.is_empty() || token_end(id, 0) != id.len() { return NO_CLASS }
+    let k = g.box_of(id)
+    if label != id { g.boxes[k].label = label }
+    if brace >= rest.len() { return NO_CLASS }
+    if !rest.ends_with("}") { return if brace + 1 == rest.len() { k } else { NO_CLASS } }
+    let inner = rest[brace + 1..rest.len() - 1].trim()
+    if inner.starts_with("<<") && inner.ends_with(">>") { g.boxes[k].note = inner.clone() }
+    NO_CLASS
+}
+
+priv fn ClassGraph.box_of(mut g: ClassGraph, id: str) -> u64 {
+    let k = g.ids.lookup(id) ?? NO_CLASS
+    if k != NO_CLASS { return k }
+    g.ids.insert(id.clone(), g.boxes.len())
+    g.boxes.push(ClassBox { label: id.clone() })
+    g.boxes.len() - 1
+}
+
+/// Adds `+name(args) type` as a method or `+type name` as an attribute, shown as `+name: type`.
+priv fn ClassGraph.member(mut g: ClassGraph, k: u64, line: str) {
+    let s = strip_semicolon(line)
+    if s.is_empty() { return }
+    let vis = ""
+    let c = s.byte(0)
+    if c == '+' || c == '-' || c == '#' || c == '~' {
+        vis = s[0..1].clone()
+        s = s[1..s.len()].trim().clone()
+    }
+    let open = find_at(s, 1, "(")
+    let close = if open < s.len() { find_at(s, open, ")") } else { NO_AT }
+    if close < s.len() {
+        let kind = s[close + 1..s.len()].trim().clone()
+        g.boxes[k].methods.push(cells_of("${vis}${bare_member(s[0..open])}${member_type(kind)}"))
+        return
+    }
+    let e = token_end(s, 0)
+    let (kind, name) = if e < s.len() { (s[0..e].clone(), join_words(s[e..s.len()])) } else { ("", s.clone()) }
+    g.boxes[k].attrs.push(cells_of("${vis}${bare_member(name)}${member_type(kind)}"))
+}
+
+priv fn member_type(kind: str) -> str { if kind.is_empty() { "" } else { ": $kind" } }
+
+/// A member name without its static (`$`) or abstract (`*`) mark.
+priv fn bare_member(name: str) -> str {
+    let t = name.trim()
+    if t.ends_with("$") || t.ends_with("*") { t[0..t.len() - 1].clone() } else { t.clone() }
+}
+
+priv fn join_words(s: str) -> str {
+    let out = ""
+    let i = past_space(s, 0)
+    while i < s.len() {
+        let e = token_end(s, i)
+        if !out.is_empty() { out.push(" ") }
+        out.push(s[i..e])
+        i = past_space(s, e)
+    }
+    out
+}
+
+/// `A "1" <|-- "n" B : label`. The cardinalities have no place in the drawing.
+priv fn class_relation(mut g: ClassGraph, line: str) {
+    let from_end = token_end(line, 0)
+    let at = skip_quoted(line, past_space(line, from_end))
+    let arrow_end = token_end(line, at)
+    let to_at = skip_quoted(line, past_space(line, arrow_end))
+    let .Some((kind, dashed, at_to)) = class_arrow(line[at..arrow_end]) else { return }
+    if to_at >= line.len() { return }
+    let end = to_at + 1
+    while end < line.len() && line.byte(end) != ':' && !is_space_char(line.byte(end)) { end += 1 }
+    let colon = past_space(line, end)
+    if colon < line.len() && line.byte(colon) != ':' { return }
+    let label = if colon < line.len() { line[colon + 1..line.len()].trim().clone() } else { "" }
+    let from = g.box_of(line[0..from_end].clone())
+    let to = g.box_of(line[to_at..end].clone())
+    g.rels.push(ClassRel { from, to, kind, dashed, at_to, label })
+}
+
+/// Past a `"…"` at `at` and the blanks after it.
+priv fn skip_quoted(s: str, at: u64) -> u64 {
+    if byte_at(s, at) != '"' { return at }
+    let q = find_at(s, at + 1, "\"")
+    if q < s.len() { past_space(s, q + 1) } else { at }
+}
+
+/// Kind, dashed, and whether the marker sits at the second class.
+priv fn class_arrow(a: str) -> Option<(RelKind, bool, bool)> {
+    if a == "<|--" { return .Some((.Inherit, false, false)) }
+    if a == "--|>" { return .Some((.Inherit, false, true)) }
+    if a == "<|.." { return .Some((.Inherit, true, false)) }
+    if a == "..|>" { return .Some((.Inherit, true, true)) }
+    if a == "*--" { return .Some((.Compose, false, false)) }
+    if a == "--*" { return .Some((.Compose, false, true)) }
+    if a == "o--" { return .Some((.Aggregate, false, false)) }
+    if a == "--o" { return .Some((.Aggregate, false, true)) }
+    if a == "-->" || a == "--" { return .Some((.Associate, false, true)) }
+    if a == "..>" { return .Some((.Associate, true, true)) }
+    .None
+}
+
+// ---- Drawing
+
+priv const CLASS_GAP_X: i64 = 4
+priv const CLASS_GAP_Y: i64 = 3
+
+/// Draws a class diagram as beautiful-mermaid does: rows of boxes, parents above children.
+/// `None` when it has no classes.
+pub fn draw_class(lines: Vec<str>) -> Option<Canvas> {
+    let g = parse_class(lines)
+    if g.boxes.is_empty() { return .None }
+    let secs = [class_sections(b) for b in g.boxes]
+    let slots = class_slots(g, secs)
+    let (w, h) = slots_extent(slots)
+    let c = Canvas.new(w, h)
+    for k in 0..slots.len() { c.sections(slots[k].x, slots[k].y, secs[k]) }
+    for r in g.rels { class_line_between(mut c, slots[r.from], slots[r.to], r, w) }
+    if c.bad { .None } else { .Some(c) }
+}
+
+/// Canvas size around `slots`, with the margin relation lines may use.
+pub fn slots_extent(slots: Vec<Slot>) -> (i64, i64) {
+    let (w, h): (i64, i64) = (0, 0)
+    for s in slots {
+        w = std.num.max(w, s.x + s.w)
+        h = std.num.max(h, s.y + s.h)
+    }
+    (w + 4, h + 2)
+}
+
+priv fn class_sections(b: ClassBox) -> Vec<Vec<Vec<u32>>> {
+    let head: Vec<Vec<u32>> = []
+    if !b.note.is_empty() { head.push(cells_of(b.note)) }
+    head.push(cells_of(b.label))
+    let out: Vec<Vec<Vec<u32>>> = [head]
+    if !b.attrs.is_empty() || !b.methods.is_empty() { out.push(b.attrs.clone()) }
+    if !b.methods.is_empty() { out.push(b.methods.clone()) }
+    out
+}
+
+/// Rows of boxes by the longest way down from a root.
+priv fn class_slots(g: ClassGraph, secs: Vec<Vec<Vec<Vec<u32>>>>) -> Vec<Slot> {
+    let n = g.boxes.len()
+    let kids: Vec<Vec<u64>> = [[] for _ in 0..n]
+    let is_child: Vec<bool> = [false for _ in 0..n]
+    for r in g.rels {
+        let (up, down) = if r.kind == .Inherit && r.at_to { (r.to, r.from) } else { (r.from, r.to) }
+        if !kids[up].contains(down) { kids[up].push(down) }
+        is_child[down] = true
+    }
+    let level: Vec<u64> = [0 for _ in 0..n]
+    let queue: Vec<u64> = [k for k in 0..n if !is_child[k]]
+    let at: u64 = 0
+    while at < queue.len() {
+        let k = queue[at]
+        at += 1
+        for c in kids[k] {
+            // The cap ends cycles: no chain of distinct classes is longer.
+            if level[k] + 1 < n && level[c] < level[k] + 1 {
+                level[c] = level[k] + 1
+                queue.push(c)
+            }
+        }
+    }
+    let out: Vec<Slot> = [Slot { x: 0, y: 0, w: 0, h: 0 } for _ in 0..n]
+    let y: i64 = 0
+    for lv in 0..n {
+        let x: i64 = 0
+        let tall: i64 = 0
+        for k in 0..n {
+            if level[k] != lv { continue }
+            let (w, h) = sections_size(secs[k])
+            out[k] = Slot { x, y, w, h }
+            x += w + CLASS_GAP_X
+            tall = std.num.max(tall, h)
+        }
+        if tall > 0 { y += tall + CLASS_GAP_Y }
+    }
+    out
+}
+
+/// The line, marker and label of relation `r` from box `a` to box `b`: straight or bent once
+/// between rows, or under both boxes when they share one.
+priv fn class_line_between(mut c: Canvas, a: Slot, b: Slot, r: ClassRel, w: i64) {
+    let line_h = if r.dashed { DASH_H } else { LINE_H }
+    let line_v = if r.dashed { DASH_V } else { LINE_V }
+    let (ax, bx) = (a.mid(), b.mid())
+    let (a_end, b_end) = (a.y + a.h - 1, b.y + b.h - 1)
+    let label_y: i64 = 0
+    if a_end < b.y {
+        let mid = a_end + (b.y - a_end) / 2
+        c.vline(ax, a_end + 1, mid + 1, line_v)
+        class_jog(mut c, ax, bx, mid, line_h, true)
+        c.vline(bx, mid + 1, b.y, line_v)
+        if r.at_to { c.set(bx, b.y - 1, class_marker(r.kind, true)) } else { c.set(ax, a_end + 1, class_marker(r.kind, true)) }
+        label_y = (a_end + b.y) / 2
+    } else if b_end < a.y {
+        let mid = b_end + (a.y - b_end) / 2
+        c.vline(ax, mid, a.y, line_v)
+        class_jog(mut c, ax, bx, mid, line_h, false)
+        c.vline(bx, b_end + 1, mid, line_v)
+        // A parent's triangle points up at it, whichever end it is on.
+        if r.at_to { c.set(bx, b_end + 1, class_marker(r.kind, r.kind == .Inherit)) } else { c.set(ax, a.y - 1, class_marker(r.kind, false)) }
+        label_y = (b_end + a.y) / 2
+    } else {
+        let low = std.num.max(a_end, b_end) + 2
+        c.grow(w + 1, low + 2)
+        c.vline(ax, a_end + 1, low + 1, line_v)
+        c.hline(std.num.min(ax, bx), std.num.max(ax, bx) + 1, low, line_h)
+        c.vline(bx, b_end + 1, low, line_v)
+        if r.at_to { c.set(bx, b_end + 1, class_marker(r.kind, false)) } else { c.set(ax, a_end + 1, class_marker(r.kind, true)) }
+        label_y = low
+    }
+    if r.label.is_empty() { return }
+    let text = cells_of(" ${r.label} ")
+    c.put((ax + bx) / 2 - text.len().to_i64() / 2, label_y, text, 0, w)
+}
+
+/// The sideways part of a bent line between columns `ax` and `bx`, with its corners.
+priv fn class_jog(mut c: Canvas, ax: i64, bx: i64, y: i64, line: u32, down: bool) {
+    if ax == bx { return }
+    c.hline(std.num.min(ax, bx), std.num.max(ax, bx) + 1, y, line)
+    let (at_a, at_b) = if ax < bx {
+        if down { (CORNER_BL, CORNER_TR) } else { (CORNER_TL, CORNER_BR) }
+    } else {
+        if down { (CORNER_BR, CORNER_TL) } else { (CORNER_TR, CORNER_BL) }
+    }
+    c.set(ax, y, at_a)
+    c.set(bx, y, at_b)
+}
+
+/// `down` is the way the line runs into the marker. Inheritance triangles sit under the parent,
+/// so the same way shows the opposite point.
+priv fn class_marker(kind: RelKind, down: bool) -> u32 {
+    match kind {
+        .Inherit => if down { 0x25b3u32 } else { 0x25bdu32 },
+        .Compose => 0x25c6u32,
+        .Aggregate => 0x25c7u32,
+        .Associate => if down { HEAD_DOWN } else { HEAD_UP },
+    }
+}

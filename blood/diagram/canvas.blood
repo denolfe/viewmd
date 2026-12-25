@@ -1,0 +1,211 @@
+namespace bviewmd
+
+/// Drawing surface for diagrams: one code point per cell, row-major. Coordinates are signed
+/// because a layout may aim left of or above the surface.
+pub struct Canvas {
+    w: i64,
+    h: i64,
+    cells: Vec<u32>,
+    /// A write missed the surface sideways: the layout is broken and the source shows instead.
+    bad: bool = false,
+}
+
+pub const BLANK: u32 = 0x20u32
+/// Right half of a two-column character; it prints nothing.
+pub const WIDE_TAIL: u32 = 0u32
+
+pub const LINE_H: u32 = 0x2500u32
+pub const LINE_V: u32 = 0x2502u32
+pub const CORNER_TL: u32 = 0x250cu32
+pub const CORNER_TR: u32 = 0x2510u32
+pub const CORNER_BL: u32 = 0x2514u32
+pub const CORNER_BR: u32 = 0x2518u32
+pub const TEE_R: u32 = 0x251cu32
+pub const TEE_L: u32 = 0x2524u32
+pub const TEE_D: u32 = 0x252cu32
+pub const TEE_U: u32 = 0x2534u32
+pub const CROSS: u32 = 0x253cu32
+pub const DASH_H: u32 = 0x254cu32
+pub const DASH_V: u32 = 0x250au32
+pub const HEAD_UP: u32 = 0x25b2u32
+pub const HEAD_DOWN: u32 = 0x25bcu32
+pub const HEAD_LEFT: u32 = 0x25c4u32
+pub const HEAD_RIGHT: u32 = 0x25bau32
+
+pub fn Canvas.new(w: i64, h: i64) -> Canvas {
+    let cells: Vec<u32> = []
+    for _ in 0..(w * h).to_u64() { cells.push(BLANK) }
+    Canvas { w, h, cells }
+}
+
+pub fn Canvas.get(c: Canvas, x: i64, y: i64) -> u32 {
+    if x < 0 || y < 0 || x >= c.w || y >= c.h { return BLANK }
+    c.cells[(y * c.w + x).to_u64()]
+}
+
+/// A write off either side marks the canvas `bad`; one above or below is dropped.
+pub fn Canvas.set(mut c: Canvas, x: i64, y: i64, ch: u32) {
+    if x < 0 || x >= c.w {
+        c.bad = true
+        return
+    }
+    if y < 0 || y >= c.h { return }
+    c.cells[(y * c.w + x).to_u64()] = ch
+}
+
+/// Enlarges the surface to at least `w` by `h`.
+pub fn Canvas.grow(mut c: Canvas, w: i64, h: i64) {
+    if w <= c.w && h <= c.h { return }
+    let next = Canvas.new(std.num.max(w, c.w), std.num.max(h, c.h))
+    for y in 0..c.h { for x in 0..c.w { next.cells[(y * next.w + x).to_u64()] = c.cells[(y * c.w + x).to_u64()] } }
+    c.w = next.w
+    c.h = next.h
+    c.cells = move next.cells
+}
+
+/// Writes `text` from (`x`, `y`), keeping only cells whose column is in `[lo, hi)`.
+pub fn Canvas.put(mut c: Canvas, x: i64, y: i64, text: Vec<u32>, lo: i64, hi: i64) {
+    let cx = x
+    for ch in text {
+        if cx >= lo && cx < hi { c.set(cx, y, ch) }
+        cx += 1
+    }
+}
+
+/// Horizontal run over columns `[x0, x1)`.
+pub fn Canvas.hline(mut c: Canvas, x0: i64, x1: i64, y: i64, ch: u32) {
+    let x = x0
+    while x < x1 {
+        c.set(x, y, ch)
+        x += 1
+    }
+}
+
+/// Vertical run over rows `[y0, y1)`.
+pub fn Canvas.vline(mut c: Canvas, x: i64, y0: i64, y1: i64, ch: u32) {
+    let y = y0
+    while y < y1 {
+        c.set(x, y, ch)
+        y += 1
+    }
+}
+
+/// Box border with its corners at (`x`, `y`) and (`x + w - 1`, `y + h - 1`).
+pub fn Canvas.frame(mut c: Canvas, x: i64, y: i64, w: i64, h: i64) {
+    let r = x + w - 1
+    let b = y + h - 1
+    c.hline(x + 1, r, y, LINE_H)
+    c.hline(x + 1, r, b, LINE_H)
+    c.vline(x, y + 1, b, LINE_V)
+    c.vline(r, y + 1, b, LINE_V)
+    c.set(x, y, CORNER_TL)
+    c.set(r, y, CORNER_TR)
+    c.set(x, b, CORNER_BL)
+    c.set(r, b, CORNER_BR)
+}
+
+/// Box of stacked sections with rules between them; an empty section takes one blank row.
+pub fn Canvas.sections(mut c: Canvas, x: i64, y: i64, secs: Vec<Vec<Vec<u32>>>) {
+    let (w, h) = sections_size(secs)
+    c.frame(x, y, w, h)
+    let row = y + 1
+    for s in 0..secs.len() {
+        for line in secs[s] {
+            // Blanks stay transparent, so only the text itself lands on the canvas.
+            let cx = x + 2
+            for ch in line {
+                if ch != BLANK { c.set(cx, row, ch) }
+                cx += 1
+            }
+            row += 1
+        }
+        if secs[s].is_empty() { row += 1 }
+        if s + 1 == secs.len() { break }
+        c.hline(x + 1, x + w - 1, row, LINE_H)
+        c.set(x, row, TEE_R)
+        c.set(x + w - 1, row, TEE_L)
+        row += 1
+    }
+}
+
+/// Width and height `Canvas.sections` needs.
+pub fn sections_size(secs: Vec<Vec<Vec<u32>>>) -> (i64, i64) {
+    let text_w: u64 = 0
+    let rows: u64 = 0
+    for s in secs {
+        for line in s { text_w = std.num.max(text_w, line.len()) }
+        rows += std.num.max(s.len(), 1)
+    }
+    (text_w.to_i64() + 4, (rows + secs.len() + 1).to_i64())
+}
+
+/// Lays `ch` over what the cell shows: box lines join into tees and crosses, blanks are
+/// transparent, anything else replaces.
+pub fn Canvas.overlay(mut c: Canvas, x: i64, y: i64, ch: u32) {
+    if ch == BLANK { return }
+    let (old, new) = (line_arms(c.get(x, y)), line_arms(ch))
+    c.set(x, y, if old > 0 && new > 0 { arms_line(old | new) } else { ch })
+}
+
+/// Mirrors the canvas top to bottom, turning arrowheads, corners and tees with it.
+pub fn Canvas.flip(mut c: Canvas) {
+    let next = Canvas.new(c.w, c.h)
+    for y in 0..c.h { for x in 0..c.w { next.set(x, c.h - 1 - y, flipped(c.get(x, y))) } }
+    c.cells = move next.cells
+}
+
+priv fn flipped(ch: u32) -> u32 {
+    if ch == HEAD_UP { return HEAD_DOWN }
+    if ch == HEAD_DOWN { return HEAD_UP }
+    let arms = line_arms(ch)
+    if arms == 0 { return ch }
+    arms_line((arms & (ARM_L | ARM_R)) | (if arms & ARM_U > 0 { ARM_D } else { 0 }) | (if arms & ARM_D > 0 { ARM_U } else { 0 }))
+}
+
+priv const ARM_U: u64 = 1
+priv const ARM_D: u64 = 2
+priv const ARM_L: u64 = 4
+priv const ARM_R: u64 = 8
+
+/// The directions a solid box line reaches from its cell, as `ARM_*` bits; 0 for other glyphs.
+priv fn line_arms(ch: u32) -> u64 {
+    if ch < 0x2500u32 || ch > 0x253cu32 { return 0 }
+    if ch == LINE_H { return ARM_L | ARM_R }
+    if ch == LINE_V { return ARM_U | ARM_D }
+    if ch == CORNER_TL { return ARM_D | ARM_R }
+    if ch == CORNER_TR { return ARM_D | ARM_L }
+    if ch == CORNER_BL { return ARM_U | ARM_R }
+    if ch == CORNER_BR { return ARM_U | ARM_L }
+    if ch == TEE_R { return ARM_U | ARM_D | ARM_R }
+    if ch == TEE_L { return ARM_U | ARM_D | ARM_L }
+    if ch == TEE_D { return ARM_D | ARM_L | ARM_R }
+    if ch == TEE_U { return ARM_U | ARM_L | ARM_R }
+    if ch == CROSS { return ARM_U | ARM_D | ARM_L | ARM_R }
+    0
+}
+
+priv fn arms_line(arms: u64) -> u32 {
+    let (u, d) = (arms & ARM_U > 0, arms & ARM_D > 0)
+    let (l, r) = (arms & ARM_L > 0, arms & ARM_R > 0)
+    if l && r { return if u && d { CROSS } else if d { TEE_D } else if u { TEE_U } else { LINE_H } }
+    if u && d { return if r { TEE_R } else if l { TEE_L } else { LINE_V } }
+    if d { return if r { CORNER_TL } else { CORNER_TR } }
+    if r { CORNER_BL } else { CORNER_BR }
+}
+
+/// `s` as canvas cells: one per code point, two for a wide character.
+pub fn cells_of(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for scalar in s.chars() {
+        let ch: u32 = scalar
+        out.push(ch)
+        if ch >= 0x1100u32 && cols(char_str(ch)) == 2 { out.push(WIDE_TAIL) }
+    }
+    out
+}
+
+priv fn char_str(ch: u32) -> str {
+    let s = ""
+    std.text.push_scalar(mut s, ch)
+    s
+}

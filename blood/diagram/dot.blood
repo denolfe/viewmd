@@ -1,0 +1,271 @@
+namespace bviewmd
+
+/// One DOT token. `mark` is a punctuation byte (`>` for an edge operator) or 0 for an id.
+priv struct DotTok {
+    text: str = "",
+    mark: u8 = 0,
+    quoted: bool = false,
+}
+
+priv struct DotAttr {
+    key: str,
+    value: str,
+}
+
+/// Parser state. `mentions` and `edges` hold node indexes; `clusters` close inner first.
+priv struct DotRead {
+    toks: Vec<DotTok>,
+    at: u64 = 0,
+    ids: Map<str, u64>,
+    names: Vec<str> = [],
+    labels: Vec<str> = [],
+    edges: Vec<(u64, u64, str)> = [],
+    clusters: Vec<DotCluster> = [],
+    dir: str = "TB",
+    /// The source is not DOT, or uses records, ports or HTML labels, which a flowchart cannot show.
+    bad: bool = false,
+}
+
+priv struct DotCluster {
+    label: str = "",
+    nodes: Vec<u64> = [],
+}
+
+priv const NO_CLUSTER: u64 = 0xffffffffffffffff
+
+/// Reads the DOT subset that maps onto a flowchart. `None` when it does not, so the source shows.
+pub fn parse_dot(src: str) -> Option<FlowGraph> {
+    let .Some(toks) = dot_tokens(src) else { return .None }
+    let r = DotRead { toks, ids: Map.new<str, u64>() }
+    if r.word() == "strict" { r.at += 1 }
+    if r.word() != "digraph" && r.word() != "graph" { return .None }
+    r.at += 1
+    if r.is_id() { r.at += 1 }
+    if !r.take('{') { return .None }
+    // Clusters under construction, innermost last.
+    let open: Vec<DotCluster> = []
+    dot_body(mut r, mut open, false, "")
+    if r.bad || r.names.is_empty() { return .None }
+    .Some(dot_graph(r))
+}
+
+/// Loose nodes first, then each cluster's, the order viewmd's mermaid translation gives them.
+priv fn dot_graph(r: DotRead) -> FlowGraph {
+    let b = FlowBuild.new()
+    b.set_direction(r.dir)
+    let index: Vec<u64> = [NO_GROUP for _ in 0..r.names.len()]
+    for k in 0..r.names.len() {
+        let inside = for c in r.clusters { if c.nodes.contains(k) { break true } } else { false }
+        if !inside { index[k] = b.node(r.names[k], join_words(r.labels[k])) }
+    }
+    for c in r.clusters {
+        b.open_group(join_words(c.label))
+        for k in c.nodes { index[k] = b.node(r.names[k], join_words(r.labels[k])) }
+        b.close_group()
+    }
+    for e in r.edges { b.edge(index[e.0], index[e.1], join_words(e.2)) }
+    b.finish()
+}
+
+// ---- Statements
+
+/// Statements up to the matching `}`. `cluster` tells whether `open`'s last entry takes the
+/// nodes named here; `shape` is the scope's default node shape.
+priv fn dot_body(mut r: DotRead, mut open: Vec<DotCluster>, cluster: bool, shape: str) {
+    let scope = shape.clone()
+    while !r.bad {
+        if r.at >= r.toks.len() {
+            r.bad = true
+            return
+        }
+        if r.take('}') { return }
+        if r.take(';') || r.take(',') { continue }
+        dot_statement(mut r, mut open, cluster, mut scope)
+    }
+}
+
+priv fn dot_statement(mut r: DotRead, mut open: Vec<DotCluster>, cluster: bool, mut shape: str) {
+    let word = r.word()
+    if word == "subgraph" {
+        r.at += 1
+        let name = if r.is_id() { r.next_text() } else { "" }
+        if !r.take('{') {
+            r.bad = true
+            return
+        }
+        // Graphviz boxes only `cluster*` subgraphs; the others just scope defaults.
+        if !name.starts_with("cluster") { return dot_body(mut r, mut open, cluster, shape) }
+        open.push(DotCluster {})
+        dot_body(mut r, mut open, true, shape)
+        r.clusters.push(open.pop() ?? DotCluster {})
+        return
+    }
+    if word == "node" || word == "edge" || word == "graph" {
+        r.at += 1
+        let attrs = dot_attrs(mut r)
+        if word == "node" { shape = dot_attr(attrs, "shape") ?? shape }
+        if word == "graph" { for a in attrs { dot_graph_attr(mut r, mut open, cluster, a) } }
+        return
+    }
+    if r.at + 2 < r.toks.len() && r.is_id() && r.toks[r.at + 1].mark == '=' {
+        let key = r.next_text()
+        r.at += 1
+        let value = r.next_text()
+        return dot_graph_attr(mut r, mut open, cluster, DotAttr { key, value })
+    }
+    dot_chain(mut r, mut open, cluster, shape)
+}
+
+/// `a`, `a [label=x]` or `a -> b -> c [label=x]`.
+priv fn dot_chain(mut r: DotRead, mut open: Vec<DotCluster>, cluster: bool, shape: str) {
+    let chain: Vec<u64> = []
+    loop {
+        // A `:` after an id is a record port.
+        if !r.is_id() || (r.at + 1 < r.toks.len() && r.toks[r.at + 1].mark == ':') {
+            r.bad = true
+            return
+        }
+        let id = r.next_text()
+        let k = r.ids.lookup(id) ?? NO_GROUP
+        if k == NO_GROUP {
+            k = r.names.len()
+            r.ids.insert(id.clone(), k)
+            r.names.push(id.clone())
+            r.labels.push(id)
+        }
+        chain.push(k)
+        if !r.take('>') { break }
+    }
+    let attrs = dot_attrs(mut r)
+    let label = dot_attr(attrs, "label")
+    let kind = shape.clone()
+    let text = (label ?? "").clone()
+    if chain.len() == 1 {
+        if label is .Some(_) { r.labels[chain[0]] = text.clone() }
+        kind = dot_attr(attrs, "shape") ?? shape
+    }
+    if kind == "record" || kind == "Mrecord" {
+        r.bad = true
+        return
+    }
+    if cluster {
+        let c = open.len() - 1
+        for k in chain { if !open[c].nodes.contains(k) { open[c].nodes.push(k) } }
+    }
+    for i in 1..chain.len() { r.edges.push((chain[i - 1], chain[i], text.clone())) }
+}
+
+priv fn dot_graph_attr(mut r: DotRead, mut open: Vec<DotCluster>, cluster: bool, a: DotAttr) {
+    if a.key == "rankdir" && is_direction(a.value) { r.dir = a.value.clone() }
+    if a.key == "label" && cluster { open[open.len() - 1].label = a.value.clone() }
+}
+
+/// Any `[key=value, …]` lists at the cursor.
+priv fn dot_attrs(mut r: DotRead) -> Vec<DotAttr> {
+    let out: Vec<DotAttr> = []
+    while r.take('[') {
+        while r.at < r.toks.len() && !r.take(']') {
+            let key = r.next_text()
+            if r.take('=') { out.push(DotAttr { key, value: r.next_text() }) }
+        }
+    }
+    out
+}
+
+/// The last value of `key`, as DOT overrides earlier ones.
+priv fn dot_attr(attrs: Vec<DotAttr>, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    for a in attrs { if a.key == key { out = .Some(a.value.clone()) } }
+    out
+}
+
+/// The unquoted id at the cursor, which may be a keyword, else "".
+priv fn DotRead.word(r: DotRead) -> str {
+    if r.is_id() && !r.toks[r.at].quoted { r.toks[r.at].text.clone() } else { "" }
+}
+
+priv fn DotRead.is_id(r: DotRead) -> bool { r.at < r.toks.len() && r.toks[r.at].mark == 0 }
+
+priv fn DotRead.take(mut r: DotRead, mark: u8) -> bool {
+    if r.at >= r.toks.len() || r.toks[r.at].mark != mark { return false }
+    r.at += 1
+    true
+}
+
+priv fn DotRead.next_text(mut r: DotRead) -> str {
+    if r.at >= r.toks.len() { return "" }
+    r.at += 1
+    r.toks[r.at - 1].text.clone()
+}
+
+// ---- Tokens
+
+/// `None` for an HTML label, an open quote or a character DOT does not use.
+priv fn dot_tokens(s: str) -> Option<Vec<DotTok>> {
+    let out: Vec<DotTok> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if is_space_char(c) {
+            i += 1
+        } else if c == '#' || starts_at(s, i, "//") {
+            i = std.num.min(find_at(s, i, "\n"), s.len())
+        } else if starts_at(s, i, "/*") {
+            i = std.num.min(find_at(s, i + 2, "*/"), s.len() - 2) + 2
+        } else if starts_at(s, i, "->") || starts_at(s, i, "--") {
+            out.push(DotTok { mark: '>' })
+            i += 2
+        } else if c == '"' {
+            let .Some((text, end)) = dot_quoted(s, i + 1) else { return .None }
+            out.push(DotTok { text, quoted: true })
+            i = end
+        } else if c == '{' || c == '}' || c == '[' || c == ']' || c == ';' || c == ',' || c == '=' || c == ':' {
+            out.push(DotTok { mark: c })
+            i += 1
+        } else {
+            let e = dot_id_end(s, i)
+            if e == i { return .None }
+            out.push(DotTok { text: s[i..e].clone() })
+            i = e
+        }
+    }
+    .Some(out)
+}
+
+/// Text up to the closing quote, and the byte after it. DOT's line breaks (`\n`, `\l`, `\r`)
+/// become spaces, as a node shows one line.
+priv fn dot_quoted(s: str, at: u64) -> Option<(str, u64)> {
+    let out = ""
+    let i = at
+    let from = at
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' {
+            out.push(s[from..i])
+            return .Some((out, i + 1))
+        }
+        if c == '\\' && i + 1 < s.len() {
+            out.push(s[from..i])
+            let e = s.byte(i + 1)
+            let is_break = e == 'n' || e == 'l' || e == 'r'
+            if is_break { out.push(" ") }
+            from = if is_break { i + 2 } else { i + 1 }
+            i += 1 + char_len(e)
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+/// End of the bare id at `at`; a `-` that starts an edge operator is not part of it.
+priv fn dot_id_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        let c = s.byte(i)
+        let dash = c == '-' && !starts_at(s, i, "->") && !starts_at(s, i, "--")
+        if !is_flow_id(c) && c != '.' && c != '+' && !dash { break }
+        i += 1
+    }
+    i
+}

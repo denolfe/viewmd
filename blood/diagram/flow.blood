@@ -1,0 +1,617 @@
+namespace bviewmd
+
+/// Cells left between flowchart nodes, and blank cells between a node's text and its border.
+@derive(Copy, std.Eq, std.Show)
+pub struct Spacing {
+    gap: i64,
+    pad: i64,
+}
+
+/// A point, on the layout grid or on the canvas.
+@derive(Copy, std.Eq, std.Show)
+pub struct Pt {
+    x: i64,
+    y: i64,
+}
+
+/// A step or side: one of the four ways a line can run.
+@derive(Copy, std.Eq, std.Show)
+pub enum Way { Up, Down, Left, Right }
+
+/// Rows between ranks, whatever the horizontal gap.
+priv const ROW_GAP: i64 = 5
+/// Grid cells from one node to the next: a node takes 3 by 3 (border, text, border) plus one
+/// free lane for edges.
+priv const STEP: i64 = 4
+/// Rows a subgraph's frame and title add above a node that an outside edge enters.
+priv const GROUP_LEAD: i64 = 4
+priv const UNSET: i64 = -1
+
+/// Rectangle with inclusive corners; empty when `x1 <= x0`.
+@derive(Copy)
+priv struct Area {
+    x0: i64 = 0,
+    y0: i64 = 0,
+    x1: i64 = 0,
+    y1: i64 = 0,
+}
+
+/// An edge's line on the grid (its bends only), and the segment its label sits on.
+priv struct Route {
+    path: Vec<Pt> = [],
+    label_a: Pt = Pt { x: 0, y: 0 },
+    label_b: Pt = Pt { x: 0, y: 0 },
+}
+
+/// Layout state. `cols` and `rows` are the canvas sizes of grid columns and rows, `UNSET` until
+/// a node or line needs them.
+priv struct Flow {
+    at: Vec<Pt> = [],
+    taken: std.Set<u64>,
+    cols: Vec<i64> = [],
+    rows: Vec<i64> = [],
+    /// Exclusive prefix sums of `cols` and `rows`, plus the shift that makes room for groups.
+    col_at: Vec<i64> = [],
+    row_at: Vec<i64> = [],
+    shift: Pt = Pt { x: 0, y: 0 },
+    routes: Vec<Route> = [],
+    areas: Vec<Area> = [],
+    bad: bool = false,
+}
+
+/// Draws a flowchart as beautiful-mermaid does: nodes on a grid by distance from a root, edges
+/// routed through the free lanes between them, subgraphs framed around their nodes. `None` when
+/// an edge has no room for its label.
+pub fn draw_flow(g: FlowGraph, sp: Spacing) -> Option<Canvas> {
+    if g.labels.is_empty() { return .None }
+    let f = Flow { taken: std.Set.new<u64>() }
+    place_nodes(mut f, g)
+    size_lanes(mut f, g, sp)
+    for e in g.edges { route_edge(mut f, g, e, sp) }
+    if f.bad { return .None }
+    f.col_at = prefix_sums(f.cols)
+    f.row_at = prefix_sums(f.rows)
+    frame_groups(mut f, g)
+    let c = paint_flow(mut f, g)
+    if c.bad { return .None }
+    if g.upward { c.flip() }
+    .Some(c)
+}
+
+// ---- Placement
+
+priv fn place_nodes(mut f: Flow, g: FlowGraph) {
+    let n = g.labels.len()
+    let kids: Vec<Vec<u64>> = []
+    let grouped: Vec<bool> = []
+    for _ in 0..n {
+        f.at.push(Pt { x: UNSET, y: UNSET })
+        kids.push([])
+        grouped.push(false)
+    }
+    for e in g.edges { kids[e.from].push(e.to) }
+    for gr in g.groups { for k in gr.nodes { grouped[k] = true } }
+
+    // A root is a node no earlier node, root or not, points at.
+    let found: Vec<bool> = [false for _ in 0..n]
+    let roots: Vec<u64> = []
+    let has_loose_root = false
+    let has_grouped_root = false
+    for k in 0..n {
+        if !found[k] {
+            roots.push(k)
+            if !grouped[k] { has_loose_root = true } else if !kids[k].is_empty() { has_grouped_root = true }
+        }
+        found[k] = true
+        for c in kids[k] { found[c] = true }
+    }
+    // Next free cross position per rank.
+    let next: Vec<i64> = []
+    let split = g.sideways && has_loose_root && has_grouped_root
+    for k in roots { if !split || !grouped[k] { place(mut f, g, mut next, k, 0) } }
+    // Roots inside a subgraph start one rank in, clear of the loose ones.
+    if split { for k in roots { if grouped[k] { place(mut f, g, mut next, k, STEP) } } }
+    for k in 0..n {
+        let rank = if g.sideways { f.at[k].x + STEP } else { f.at[k].y + STEP }
+        for c in kids[k] { if f.at[c].x == UNSET { place(mut f, g, mut next, c, rank) } }
+    }
+}
+
+/// Puts node `k` at `rank`, in the first free spot at or after the rank's next position.
+priv fn place(mut f: Flow, g: FlowGraph, mut next: Vec<i64>, k: u64, rank: i64) {
+    let cross = lane(next, rank, 0)
+    set_lane(mut next, rank, cross + STEP, 0)
+    let p = if g.sideways { Pt { x: rank, y: cross } } else { Pt { x: cross, y: rank } }
+    while f.taken.contains(pt_key(p)) { if g.sideways { p.y += STEP } else { p.x += STEP } }
+    for dx in 0..3 { for dy in 0..3 { let _ = f.taken.insert(pt_key(Pt { x: p.x + dx.to_i64(), y: p.y + dy.to_i64() })) } }
+    f.at[k] = p
+}
+
+priv fn size_lanes(mut f: Flow, g: FlowGraph, sp: Spacing) {
+    let n = g.labels.len()
+    // The outermost group around each node.
+    let home: Vec<u64> = [NO_GROUP for _ in 0..n]
+    for i in 0..g.groups.len() { for k in g.groups[i].nodes { if home[k] == NO_GROUP { home[k] = i } } }
+    let entered: Vec<bool> = [false for _ in 0..n]
+    for e in g.edges { if home[e.to] != NO_GROUP && home[e.from] != home[e.to] { entered[e.to] = true } }
+    // Only a group's topmost entered nodes need room for its frame and title.
+    let top: Vec<i64> = [0x7fffffff for _ in 0..g.groups.len()]
+    for k in 0..n { if entered[k] { top[home[k]] = std.num.min(top[home[k]], f.at[k].y) } }
+    for k in 0..n {
+        let p = f.at[k]
+        widen(mut f.cols, p.x, 1)
+        widen(mut f.cols, p.x + 1, 2 * sp.pad + g.labels[k].len().to_i64())
+        widen(mut f.cols, p.x + 2, 1)
+        widen(mut f.rows, p.y, 1)
+        widen(mut f.rows, p.y + 1, 2 * sp.pad + 1)
+        widen(mut f.rows, p.y + 2, 1)
+        if p.x > 0 { widen(mut f.cols, p.x - 1, sp.gap) }
+        if p.y > 0 { widen(mut f.rows, p.y - 1, if entered[k] && p.y == top[home[k]] { ROW_GAP + GROUP_LEAD } else { ROW_GAP }) }
+    }
+}
+
+priv fn pt_key(p: Pt) -> u64 { (p.x.to_u64() << 32) | p.y.to_u64() }
+
+priv fn lane(v: Vec<i64>, i: i64, or: i64) -> i64 {
+    let k = i.to_u64()
+    if k < v.len() && v[k] != UNSET { v[k] } else { or }
+}
+
+priv fn set_lane(mut v: Vec<i64>, i: i64, value: i64, fill: i64) {
+    let k = i.to_u64()
+    for _ in v.len()..k + 1 { v.push(fill) }
+    v[k] = value
+}
+
+priv fn widen(mut v: Vec<i64>, i: i64, w: i64) { set_lane(mut v, i, std.num.max(lane(v, i, 0), w), UNSET) }
+
+priv fn prefix_sums(v: Vec<i64>) -> Vec<i64> {
+    let out: Vec<i64> = [0]
+    let sum: i64 = 0
+    for w in v {
+        sum += std.num.max(w, 0)
+        out.push(sum)
+    }
+    out
+}
+
+// ---- Edges
+
+/// The sides an edge prefers to leave and enter by, then its second choice.
+priv fn edge_sides(from: Pt, to: Pt, is_loop: bool, sideways: bool) -> (Way, Way, Way, Way) {
+    if is_loop { return if sideways { (.Right, .Down, .Down, .Right) } else { (.Down, .Right, .Right, .Down) } }
+    if from.x == to.x {
+        if from.y < to.y { return (.Down, .Up, .Down, .Up) }
+        return if sideways { (.Up, .Down, .Up, .Down) } else { (.Right, .Right, .Up, .Down) }
+    }
+    if from.y == to.y {
+        if from.x < to.x { return (.Right, .Left, .Right, .Left) }
+        return if sideways { (.Down, .Down, .Left, .Right) } else { (.Left, .Right, .Left, .Right) }
+    }
+    if from.x < to.x {
+        if from.y < to.y { return if sideways { (.Down, .Left, .Right, .Up) } else { (.Right, .Up, .Down, .Left) } }
+        return if sideways { (.Up, .Left, .Right, .Down) } else { (.Right, .Down, .Up, .Left) }
+    }
+    if from.y < to.y { return if sideways { (.Down, .Down, .Left, .Up) } else { (.Left, .Up, .Down, .Right) } }
+    if sideways { (.Down, .Down, .Left, .Down) } else { (.Right, .Right, .Up, .Right) }
+}
+
+/// Routes `e` by the shorter of its two choices, then widens the lanes it crosses and the one
+/// that carries its label.
+priv fn route_edge(mut f: Flow, g: FlowGraph, e: FlowEdge, sp: Spacing) {
+    let (a, b) = (f.at[e.from], f.at[e.to])
+    let (out1, in1, out2, in2) = edge_sides(a, b, e.from == e.to, g.sideways)
+    let path = bends(find_path(f.taken, port(a, out1), port(b, in1)))
+    if !path.is_empty() && (out1 != out2 || in1 != in2) {
+        let other = bends(find_path(f.taken, port(a, out2), port(b, in2)))
+        if !other.is_empty() && other.len() < path.len() { path = other }
+    }
+    for p in path {
+        if lane(f.cols, p.x, UNSET) == UNSET { widen(mut f.cols, p.x, sp.gap / 2) }
+        if lane(f.rows, p.y, UNSET) == UNSET { widen(mut f.rows, p.y, ROW_GAP / 2) }
+    }
+    let r = Route { path }
+    if !e.text.is_empty() {
+        if r.path.len() < 2 {
+            f.bad = true
+            return
+        }
+        let need = e.text.len().to_i64()
+        let k = label_segment(f, r.path, need)
+        r.label_a = r.path[k]
+        r.label_b = r.path[k + 1]
+        let lo = std.num.min(r.label_a.x, r.label_b.x)
+        let hi = std.num.max(r.label_a.x, r.label_b.x)
+        widen(mut f.cols, lo + (hi - lo) / 2, need + 2)
+    }
+    f.routes.push(r)
+}
+
+/// The first segment at least `need` columns wide, else the widest.
+priv fn label_segment(f: Flow, path: Vec<Pt>, need: i64) -> u64 {
+    let best: u64 = 0
+    let best_w: i64 = 0
+    for k in 0..path.len() - 1 {
+        let w: i64 = 0
+        let x = std.num.min(path[k].x, path[k + 1].x)
+        while x <= std.num.max(path[k].x, path[k + 1].x) {
+            w += lane(f.cols, x, 0)
+            x += 1
+        }
+        if w >= need { return k }
+        if w > best_w {
+            best = k
+            best_w = w
+        }
+    }
+    best
+}
+
+/// The middle of a node's side.
+priv fn port(p: Pt, w: Way) -> Pt {
+    match w {
+        .Up => Pt { x: p.x + 1, y: p.y },
+        .Down => Pt { x: p.x + 1, y: p.y + 2 },
+        .Left => Pt { x: p.x, y: p.y + 1 },
+        .Right => Pt { x: p.x + 2, y: p.y + 1 },
+    }
+}
+
+priv const WAYS: [Way; 4] = [.Right, .Left, .Down, .Up]
+
+/// Search bound. Lanes surround every node, so a path exists long before this many cells.
+priv const MAX_VISITS: u64 = 1_000_000
+
+@derive(Copy)
+priv struct Open {
+    p: Pt,
+    rank: i64,
+}
+
+@derive(Copy)
+priv struct Visit {
+    cost: i64,
+    from: Pt,
+}
+
+/// A* over free grid cells from `from` to `to`; empty when there is no way. Ties break as in
+/// beautiful-mermaid's binary heap, so routes match it cell for cell.
+priv fn find_path(taken: std.Set<u64>, from: Pt, to: Pt) -> Vec<Pt> {
+    let heap: Vec<Open> = [Open { p: from, rank: 0 }]
+    let seen = Map.new<u64, Visit>()
+    seen.insert(pt_key(from), Visit { cost: 0, from })
+    while !heap.is_empty() && seen.len() < MAX_VISITS {
+        let p = heap_pop(mut heap)
+        if p == to { return walk_back(seen, from, to) }
+        let cost = visit_cost(seen, p) + 1
+        for w in WAYS {
+            let q = step(p, w)
+            if q != to && (q.x < 0 || q.y < 0 || taken.contains(pt_key(q))) { continue }
+            let old = visit_cost(seen, q)
+            if old != UNSET && cost >= old { continue }
+            seen.insert(pt_key(q), Visit { cost, from: p })
+            heap_push(mut heap, Open { p: q, rank: cost + distance(q, to) })
+        }
+    }
+    []
+}
+
+priv fn visit_cost(seen: Map<u64, Visit>, p: Pt) -> i64 {
+    if seen.get_view(pt_key(p)) is .Some(v) { v.cost } else { UNSET }
+}
+
+priv fn walk_back(seen: Map<u64, Visit>, from: Pt, to: Pt) -> Vec<Pt> {
+    let out: Vec<Pt> = [to]
+    let p = to
+    while p != from {
+        let .Some(v) = seen.get_view(pt_key(p)) else { return [] }
+        p = v.from
+        out.push(p)
+    }
+    out.reverse()
+    out
+}
+
+priv fn step(p: Pt, w: Way) -> Pt {
+    match w {
+        .Up => Pt { x: p.x, y: p.y - 1 },
+        .Down => Pt { x: p.x, y: p.y + 1 },
+        .Left => Pt { x: p.x - 1, y: p.y },
+        .Right => Pt { x: p.x + 1, y: p.y },
+    }
+}
+
+/// Manhattan distance, plus one when the way there must bend.
+priv fn distance(a: Pt, b: Pt) -> i64 {
+    let dx = if a.x > b.x { a.x - b.x } else { b.x - a.x }
+    let dy = if a.y > b.y { a.y - b.y } else { b.y - a.y }
+    if dx == 0 || dy == 0 { dx + dy } else { dx + dy + 1 }
+}
+
+priv fn heap_push(mut h: Vec<Open>, item: Open) {
+    h.push(item)
+    let i = h.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if h[i].rank >= h[up].rank { return }
+        swap_open(mut h, i, up)
+        i = up
+    }
+}
+
+priv fn heap_pop(mut h: Vec<Open>) -> Pt {
+    let top = h[0].p
+    let last = h[h.len() - 1]
+    h.truncate(h.len() - 1)
+    if h.is_empty() { return top }
+    h[0] = last
+    let i: u64 = 0
+    loop {
+        let least = i
+        if 2 * i + 1 < h.len() && h[2 * i + 1].rank < h[least].rank { least = 2 * i + 1 }
+        if 2 * i + 2 < h.len() && h[2 * i + 2].rank < h[least].rank { least = 2 * i + 2 }
+        if least == i { return top }
+        swap_open(mut h, i, least)
+        i = least
+    }
+}
+
+priv fn swap_open(mut h: Vec<Open>, a: u64, b: u64) {
+    let t = h[a]
+    h[a] = h[b]
+    h[b] = t
+}
+
+/// A path's ends and corners, without the cells between.
+priv fn bends(path: Vec<Pt>) -> Vec<Pt> {
+    let out: Vec<Pt> = []
+    for k in 0..path.len() {
+        let inner = k > 0 && k + 1 < path.len()
+        if inner && path[k].x - path[k - 1].x == path[k + 1].x - path[k].x && path[k].y - path[k - 1].y == path[k + 1].y - path[k].y { continue }
+        out.push(path[k])
+    }
+    out
+}
+
+// ---- Subgraph frames
+
+/// Frames each group around its nodes and inner groups, keeps stacked root groups apart, then
+/// shifts the drawing right and down when a frame reaches past the origin.
+priv fn frame_groups(mut f: Flow, g: FlowGraph) {
+    let n = g.groups.len()
+    f.areas = [Area {} for _ in 0..n]
+    // Inner groups come after the group around them.
+    for r in 0..n {
+        let i = n - 1 - r
+        if g.groups[i].nodes.is_empty() { continue }
+        let a = Area { x0: 1_000_000, y0: 1_000_000, x1: -1_000_000, y1: -1_000_000 }
+        for c in g.groups[i].children { if !g.groups[c].nodes.is_empty() { a = hull(a, f.areas[c]) } }
+        for k in g.groups[i].nodes { a = hull(a, node_area(f, k)) }
+        f.areas[i] = Area { x0: a.x0 - 2, y0: a.y0 - 4, x1: a.x1 + 2, y1: a.y1 + 2 }
+    }
+    for i in 0..n { for j in i + 1..n { if is_root_frame(g, i) && is_root_frame(g, j) { part(mut f.areas, i, j) } } }
+    let (x, y): (i64, i64) = (0, 0)
+    for a in f.areas {
+        x = std.num.min(x, a.x0)
+        y = std.num.min(y, a.y0)
+    }
+    f.shift = Pt { x: -x, y: -y }
+    for i in 0..n {
+        let a = f.areas[i]
+        f.areas[i] = Area { x0: a.x0 - x, y0: a.y0 - y, x1: a.x1 - x, y1: a.y1 - y }
+    }
+}
+
+priv fn is_root_frame(g: FlowGraph, i: u64) -> bool { g.groups[i].parent == NO_GROUP && !g.groups[i].nodes.is_empty() }
+
+/// Pulls in the near edge of whichever of two overlapping frames lies after the other.
+priv fn part(mut areas: Vec<Area>, i: u64, j: u64) {
+    let (a, b) = (areas[i], areas[j])
+    if a.x0 < b.x1 && a.x1 > b.x0 {
+        if a.y1 >= b.y0 - 1 && a.y0 < b.y0 { areas[j].y0 = a.y1 + 2 } else if b.y1 >= a.y0 - 1 && b.y0 < a.y0 { areas[i].y0 = b.y1 + 2 }
+    }
+    a = areas[i]
+    b = areas[j]
+    if a.y0 < b.y1 && a.y1 > b.y0 {
+        if a.x1 >= b.x0 - 1 && a.x0 < b.x0 { areas[j].x0 = a.x1 + 2 } else if b.x1 >= a.x0 - 1 && b.x0 < a.x0 { areas[i].x0 = b.x1 + 2 }
+    }
+}
+
+priv fn hull(a: Area, b: Area) -> Area {
+    Area { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}
+
+priv fn node_area(f: Flow, k: u64) -> Area {
+    let p = f.at[k]
+    let c = center(f, p)
+    Area { x0: c.x, y0: c.y, x1: c.x + lane(f.cols, p.x, 0) + lane(f.cols, p.x + 1, 0), y1: c.y + lane(f.rows, p.y, 0) + lane(f.rows, p.y + 1, 0) }
+}
+
+/// The canvas cell at the middle of grid cell `p`.
+priv fn center(f: Flow, p: Pt) -> Pt {
+    Pt { x: center_of(f.cols, f.col_at, p.x) + f.shift.x, y: center_of(f.rows, f.row_at, p.y) + f.shift.y }
+}
+
+priv fn center_of(sizes: Vec<i64>, starts: Vec<i64>, i: i64) -> i64 {
+    starts[std.num.min(i.to_u64(), starts.len() - 1)] + lane(sizes, i, 0) / 2
+}
+
+// ---- Drawing
+
+/// One edge's ink, laid over the canvas as a whole so its own strokes replace each other while
+/// other edges join into tees and crosses.
+priv struct Ink {
+    cells: Map<u64, u32>,
+}
+
+/// Where an edge's first stroke starts and its last one ends, for the tee and the arrowhead.
+@derive(Copy)
+priv struct Ends {
+    start: Pt,
+    tip: Pt,
+    tip_way: Way,
+}
+
+priv fn paint_flow(mut f: Flow, g: FlowGraph) -> Canvas {
+    let c = Canvas.new(f.col_at[f.col_at.len() - 1], f.row_at[f.row_at.len() - 1])
+    // Frames go outermost first, so an inner one joins the lines of the one around it.
+    let depths = group_depths(g)
+    for depth in 0..g.groups.len() {
+        let drawn = false
+        for i in 0..g.groups.len() {
+            if depths[i] != depth { continue }
+            drawn = true
+            overlay_box(mut c, f.areas[i], [])
+        }
+        if !drawn { break }
+    }
+    for k in 0..g.labels.len() { overlay_box(mut c, node_area(f, k), g.labels[k]) }
+
+    let ends: Vec<Option<Ends>> = []
+    for r in f.routes { ends.push(draw_route(mut c, f, r)) }
+    for r in f.routes { draw_corners(mut c, f, r) }
+    for e in ends { if e is .Some(e) { c.overlay(e.tip.x, e.tip.y, arrow_head(e.tip_way)) } }
+    for k in 0..ends.len() { if ends[k] is .Some(e) { draw_exit(mut c, f.routes[k], e.start) } }
+    for k in 0..f.routes.len() { draw_edge_label(mut c, f, f.routes[k], g.edges[k].text) }
+
+    for i in 0..g.groups.len() {
+        let a = f.areas[i]
+        if g.groups[i].nodes.is_empty() || a.x1 <= a.x0 || a.y1 <= a.y0 { continue }
+        let label = g.groups[i].label
+        let lead = std.num.max(1, (a.x1 - a.x0) / 2 - label.len().to_i64() / 2)
+        overlay_text(mut c, a.x0 + lead, a.y0 + 1, label, a.x1)
+    }
+    c
+}
+
+/// How many groups lie around each group. A parent comes before its children, so one pass does.
+priv fn group_depths(g: FlowGraph) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for gr in g.groups { out.push(if gr.parent == NO_GROUP { 0 } else { out[gr.parent] + 1 }) }
+    out
+}
+
+/// A frame around `a` with `label` in its middle.
+priv fn overlay_box(mut c: Canvas, a: Area, label: Vec<u32>) {
+    if a.x1 <= a.x0 || a.y1 <= a.y0 { return }
+    c.grow(a.x1 + 1, a.y1 + 1)
+    let x = a.x0 + 1
+    while x < a.x1 {
+        c.overlay(x, a.y0, LINE_H)
+        c.overlay(x, a.y1, LINE_H)
+        x += 1
+    }
+    let y = a.y0 + 1
+    while y < a.y1 {
+        c.overlay(a.x0, y, LINE_V)
+        c.overlay(a.x1, y, LINE_V)
+        y += 1
+    }
+    c.overlay(a.x0, a.y0, CORNER_TL)
+    c.overlay(a.x1, a.y0, CORNER_TR)
+    c.overlay(a.x0, a.y1, CORNER_BL)
+    c.overlay(a.x1, a.y1, CORNER_BR)
+    let n = label.len().to_i64()
+    overlay_text(mut c, a.x0 + (a.x1 - a.x0) / 2 - (n + 1) / 2 + 1, a.y0 + (a.y1 - a.y0) / 2, label, a.x1)
+}
+
+/// `text` from (`x`, `y`), stopping before column `end`; its blanks let the lines below show.
+priv fn overlay_text(mut c: Canvas, x: i64, y: i64, text: Vec<u32>, end: i64) {
+    let cx = x
+    for ch in text {
+        if cx >= end { return }
+        c.overlay(cx, y, ch)
+        cx += 1
+    }
+}
+
+/// Draws the strokes of a route, one cell short of each bend. `None` when it has none.
+priv fn draw_route(mut c: Canvas, f: Flow, r: Route) -> Option<Ends> {
+    let ink = Ink { cells: Map.new<u64, u32>() }
+    let first: Option<Pt> = .None
+    let ends = Ends { start: Pt { x: 0, y: 0 }, tip: Pt { x: 0, y: 0 }, tip_way: .Down }
+    for k in 1..r.path.len() {
+        let (a, b) = (center(f, r.path[k - 1]), center(f, r.path[k]))
+        if a == b { continue }
+        let way = way_of(a, b)
+        let from = step(a, way)
+        let steps = distance(a, b) - 1
+        let p = from
+        for _ in 0..std.num.max(steps, 0).to_u64() {
+            ink.cells.insert(pt_key(p), if way == .Left || way == .Right { LINE_H } else { LINE_V })
+            p = step(p, way)
+        }
+        // Two bends next to each other leave no stroke; the arrow then sits on the first.
+        let (start, tip) = if steps > 0 { (from, step(b, back(way))) } else { (a, a) }
+        if first is .None { first = .Some(start) }
+        ends = Ends { start: first ?? start, tip, tip_way: way }
+    }
+    ink.cells.for_each { (key: u64, ch: u32) -> () => c.overlay((key >> 32).to_i64(), (key & 0xffffffff).to_i64(), ch) }
+    if first is .None { .None } else { .Some(ends) }
+}
+
+/// Which way `b` lies from `a`, along the axis they share.
+priv fn way_of(a: Pt, b: Pt) -> Way {
+    if a.x == b.x { return if a.y < b.y { .Down } else { .Up } }
+    if a.x < b.x { .Right } else { .Left }
+}
+
+priv fn back(w: Way) -> Way {
+    match w {
+        .Up => .Down,
+        .Down => .Up,
+        .Left => .Right,
+        .Right => .Left,
+    }
+}
+
+priv fn arrow_head(w: Way) -> u32 {
+    match w {
+        .Up => HEAD_UP,
+        .Down => HEAD_DOWN,
+        .Left => HEAD_LEFT,
+        .Right => HEAD_RIGHT,
+    }
+}
+
+priv fn draw_corners(mut c: Canvas, f: Flow, r: Route) {
+    if r.path.len() < 3 { return }
+    for k in 1..r.path.len() - 1 {
+        let p = center(f, r.path[k])
+        let (into, out) = (back(way_of(r.path[k - 1], r.path[k])), way_of(r.path[k], r.path[k + 1]))
+        c.overlay(p.x, p.y, arms_line(way_arm(into) | way_arm(out)))
+    }
+}
+
+priv fn way_arm(w: Way) -> u64 {
+    match w {
+        .Up => ARM_U,
+        .Down => ARM_D,
+        .Left => ARM_L,
+        .Right => ARM_R,
+    }
+}
+
+/// The tee where an edge leaves its node's border, one cell behind the first stroke.
+priv fn draw_exit(mut c: Canvas, r: Route, start: Pt) {
+    let way = way_of(r.path[0], r.path[1])
+    let p = step(start, back(way))
+    c.overlay(p.x, p.y, match way {
+        .Up => TEE_U,
+        .Down => TEE_D,
+        .Left => TEE_L,
+        .Right => TEE_R,
+    })
+}
+
+/// The label over the middle of its segment.
+priv fn draw_edge_label(mut c: Canvas, f: Flow, r: Route, text: Vec<u32>) {
+    if text.is_empty() { return }
+    let (a, b) = (center(f, r.label_a), center(f, r.label_b))
+    let (lo_x, lo_y) = (std.num.min(a.x, b.x), std.num.min(a.y, b.y))
+    let n = text.len().to_i64()
+    let x = lo_x + (std.num.max(a.x, b.x) - lo_x) / 2 - n / 2
+    let y = lo_y + (std.num.max(a.y, b.y) - lo_y) / 2
+    c.grow(x + n + 1, y + 1)
+    overlay_text(mut c, x, y, text, x + n)
+}

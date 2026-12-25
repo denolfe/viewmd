@@ -1,0 +1,362 @@
+namespace bviewmd
+
+pub const NO_GROUP: u64 = 0xffffffffffffffff
+
+/// A flowchart, state diagram or DOT graph, ready to lay out. Nodes are their labels, in order
+/// of first mention.
+pub struct FlowGraph {
+    /// `LR` and `RL`; every other direction runs down the page.
+    sideways: bool = false,
+    /// `BT`: laid out downward, then mirrored.
+    upward: bool = false,
+    labels: Vec<Vec<u32>> = [],
+    edges: Vec<FlowEdge> = [],
+    groups: Vec<FlowGroup> = [],
+}
+
+pub struct FlowEdge {
+    from: u64,
+    to: u64,
+    text: Vec<u32>,
+}
+
+/// A subgraph box. `nodes` are its own nodes, `children` the groups nested in it.
+pub struct FlowGroup {
+    label: Vec<u32>,
+    nodes: Vec<u64> = [],
+    children: Vec<u64> = [],
+    parent: u64 = NO_GROUP,
+}
+
+/// Graph under construction. `open` are the groups the current line sits in, innermost last.
+pub struct FlowBuild {
+    g: FlowGraph,
+    ids: Map<str, u64>,
+    open: Vec<u64> = [],
+    /// Per group: its end was seen. A group that never ends draws no box.
+    closed: Vec<bool> = [],
+}
+
+pub fn FlowBuild.new() -> FlowBuild {
+    FlowBuild { g: FlowGraph {}, ids: Map.new<str, u64>() }
+}
+
+/// The node named `id`, added with `label` if new, and claimed by the innermost open group.
+pub fn FlowBuild.node(mut b: FlowBuild, id: str, label: str) -> u64 {
+    let k = b.ids.lookup(id) ?? NO_GROUP
+    if k == NO_GROUP {
+        k = b.g.labels.len()
+        b.ids.insert(id.clone(), k)
+        b.g.labels.push(cells_of(label))
+    }
+    if !b.open.is_empty() {
+        let at = b.open[b.open.len() - 1]
+        if !b.g.groups[at].nodes.contains(k) { b.g.groups[at].nodes.push(k) }
+    }
+    k
+}
+
+pub fn FlowBuild.edge(mut b: FlowBuild, from: u64, to: u64, label: str) {
+    b.g.edges.push(FlowEdge { from, to, text: cells_of(label) })
+}
+
+pub fn FlowBuild.open_group(mut b: FlowBuild, label: str) {
+    let parent = if b.open.is_empty() { NO_GROUP } else { b.open[b.open.len() - 1] }
+    b.open.push(b.g.groups.len())
+    b.g.groups.push(FlowGroup { label: cells_of(label), parent })
+    b.closed.push(false)
+}
+
+pub fn FlowBuild.close_group(mut b: FlowBuild) {
+    if b.open.is_empty() { return }
+    b.closed[b.open[b.open.len() - 1]] = true
+    b.open.truncate(b.open.len() - 1)
+}
+
+pub fn FlowBuild.set_direction(mut b: FlowBuild, dir: str) {
+    let d = ascii_lower(dir)
+    b.g.sideways = d == "lr" || d == "rl"
+    b.g.upward = d == "bt"
+}
+
+/// The finished graph: complete groups in document order, outer before inner, each node owned by
+/// the first innermost group that names it and listed in every group around that one.
+pub fn FlowBuild.finish(move b: FlowBuild) -> FlowGraph {
+    let FlowBuild { g, closed, .. } = move b
+    let n = g.groups.len()
+    // Groups open outer first, so a parent's fate is settled before its children's.
+    let index: Vec<u64> = []
+    let out: Vec<FlowGroup> = []
+    for i in 0..n {
+        let up = g.groups[i].parent
+        let keep = closed[i] && (up == NO_GROUP || index[up] != NO_GROUP)
+        index.push(if keep { out.len() } else { NO_GROUP })
+        if !keep { continue }
+        let parent = if up == NO_GROUP { NO_GROUP } else { index[up] }
+        if parent != NO_GROUP { out[parent].children.push(out.len()) }
+        out.push(FlowGroup { label: g.groups[i].label.clone(), parent })
+    }
+    let owner: Vec<u64> = []
+    for _ in 0..g.labels.len() { owner.push(NO_GROUP) }
+    for i in 0..n { if index[i] != NO_GROUP && out[index[i]].parent == NO_GROUP { claim(g.groups, index, out, index[i], mut owner) } }
+    for k in 0..owner.len() {
+        let at = owner[k]
+        while at != NO_GROUP {
+            out[at].nodes.push(k)
+            at = out[at].parent
+        }
+    }
+    FlowGraph { sideways: g.sideways, upward: g.upward, labels: move g.labels, edges: move g.edges, groups: out }
+}
+
+/// Gives the unowned nodes of group `at` (an index into `kept`) their owner, inner groups first.
+priv fn claim(all: Vec<FlowGroup>, index: Vec<u64>, kept: Vec<FlowGroup>, at: u64, mut owner: Vec<u64>) {
+    for c in kept[at].children { claim(all, index, kept, c, mut owner) }
+    for i in 0..all.len() {
+        if index[i] != at { continue }
+        for k in all[i].nodes { if owner[k] == NO_GROUP { owner[k] = at } }
+        return
+    }
+}
+
+/// Parses a mermaid `graph` / `flowchart`; `None` when the header is not one.
+pub fn parse_flowchart(lines: Vec<str>) -> Option<FlowGraph> {
+    let head = strip_semicolon(lines[0])
+    let at = after_keyword(head, "graph", true)
+    if at == 0 { at = after_keyword(head, "flowchart", true) }
+    if at == 0 || !is_direction(head[at..head.len()]) { return .None }
+    let b = FlowBuild.new()
+    b.set_direction(head[at..head.len()])
+    for i in 1..lines.len() { flow_line(mut b, lines[i]) }
+    .Some(b.finish())
+}
+
+priv fn flow_line(mut b: FlowBuild, line: str) {
+    // Styling and interaction have no place in a text drawing.
+    for word in ["classDef", "class", "style", "linkStyle", "click", "direction"] {
+        let at = after_keyword(line, word, false)
+        if at > 0 && arrow_end(line, at) == at { return }
+    }
+    let sub = after_keyword(line, "subgraph", false)
+    if sub > 0 { return b.open_group(subgraph_label(line[sub..line.len()])) }
+    if line == "end" { return b.close_group() }
+    flow_edges(mut b, line)
+}
+
+/// `id [Title]` shows the title; anything else is the title itself.
+priv fn subgraph_label(rest: str) -> str {
+    let e = flow_id_end(rest, 0)
+    let open = past_space(rest, e)
+    if e > 0 && open < rest.len() && rest.byte(open) == '[' && rest.ends_with("]") && open + 2 < rest.len() {
+        return unquote(rest[open + 1..rest.len() - 1])
+    }
+    unquote(rest)
+}
+
+/// `A[text] -->|label| B & C --> D`: groups of nodes chained by arrows.
+priv fn flow_edges(mut b: FlowBuild, line: str) {
+    let (from, at) = flow_nodes(mut b, line, 0)
+    while !from.is_empty() && at < line.len() {
+        let (end, label) = flow_arrow(line, at)
+        if end == at { return }
+        let (to, next) = flow_nodes(mut b, line, past_space(line, end))
+        for f in from { for t in to { b.edge(f, t, label) } }
+        from = to
+        at = next
+    }
+}
+
+/// Nodes joined by `&` from byte `at`, and where the rest of the line starts.
+priv fn flow_nodes(mut b: FlowBuild, line: str, at: u64) -> (Vec<u64>, u64) {
+    let out: Vec<u64> = []
+    let i = at
+    loop {
+        let (id_end, end, label) = flow_node(line, i)
+        if id_end == i { return (out, i) }
+        out.push(b.node(line[i..id_end].clone(), if label.is_empty() { line[i..id_end].clone() } else { label }))
+        i = end
+        if starts_at(line, i, ":::") { i = flow_id_end(line, i + 3) }
+        i = past_space(line, i)
+        if i >= line.len() || line.byte(i) != '&' { return (out, i) }
+        i = past_space(line, i + 1)
+    }
+}
+
+/// Bracket pairs around a node's text, longest first. Every shape draws as a rectangle.
+priv const SHAPES: [(str, str); 14] = [("(((", ")))"), ("([", "])"), ("((", "))"), ("[[", "]]"), ("[(", ")]"), ("[/", "\\]"), ("[\\", "/]"), ("[/", "/]"), ("[\\", "\\]"), (">", "]"), ("{{", "}}"), ("[", "]"), ("(", ")"), ("{", "}")]
+
+/// The node at byte `at`: the end of its id, the end of its shape, and its text ("" for a bare
+/// id). The id ends at `at` when no node starts there.
+priv fn flow_node(line: str, at: u64) -> (u64, u64, str) {
+    let e = flow_id_end(line, at)
+    if e == at { return (at, at, "") }
+    for shape in SHAPES {
+        if !starts_at(line, e, shape.0) { continue }
+        let from = e + shape.0.len()
+        // The text holds at least one character, so `[]]` reads as `]`.
+        if from >= line.len() { continue }
+        // Quoted text may hold the closing bracket.
+        let quote = if line.byte(from) == '"' { find_at(line, from + 1, "\"") } else { NO_AT }
+        let close = find_at(line, if quote < line.len() { quote } else { from + char_len(line.byte(from)) }, shape.1)
+        if close < line.len() { return (e, close + shape.1.len(), unquote(line[from..close])) }
+    }
+    (e, e, "")
+}
+
+/// End of the node id at `at`. A `-` belongs to the id only before another id character, so
+/// `A-->B` ends the id at the arrow.
+priv fn flow_id_end(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        let c = s.byte(i)
+        let dash = c == '-' && is_flow_id(byte_at(s, i + 1))
+        if !is_flow_id(c) && !dash { break }
+        i += 1
+    }
+    i
+}
+
+priv fn is_flow_id(c: u8) -> bool { is_id(c) || c >= 0x80u8 }
+
+/// The arrow at byte `at`: its end (`at` when there is none) and its label, from `-->|text|` or
+/// `-- text -->`. Every style draws as a solid line with one head.
+priv fn flow_arrow(s: str, at: u64) -> (u64, str) {
+    let i = if byte_at(s, at) == '<' { at + 1 } else { at }
+    let e = arrow_end(s, i)
+    if e == i {
+        let open = if starts_at(s, i, "--") { "--" } else if starts_at(s, i, "==") { "==" } else if starts_at(s, i, "-.") { "-." } else { return (at, "") }
+        let close = find_at(s, i + 2, if open == "-." { ".-" } else { open })
+        if close >= s.len() { return (at, "") }
+        // `-. text .->` closes with the dotted arrow less its first dash.
+        let end = if open == "-." { arrow_end("-${s[close..s.len()]}", 0) } else { arrow_end(s, close) }
+        if open == "-." && end > 0 { return (close + end - 1, unquote(s[i + 2..close])) }
+        return if end > close { (end, unquote(s[i + 2..close])) } else { (at, "") }
+    }
+    if byte_at(s, e) != '|' { return (e, "") }
+    let bar = find_at(s, e + 1, "|")
+    if bar < s.len() { (bar + 1, unquote(s[e + 1..bar])) } else { (e, "") }
+}
+
+/// End of a `-->`, `---`, `-.->`, `-.-`, `==>` or `===` of any length, or `at`.
+priv fn arrow_end(s: str, at: u64) -> u64 {
+    let c = byte_at(s, at)
+    if c != '-' && c != '=' { return at }
+    let i = at + 1
+    if c == '-' && byte_at(s, i) == '.' {
+        while byte_at(s, i) == '.' { i += 1 }
+        if byte_at(s, i) != '-' { return at }
+        return if byte_at(s, i + 1) == '>' { i + 2 } else { i + 1 }
+    }
+    while byte_at(s, i) == c { i += 1 }
+    if i - at >= 2 && byte_at(s, i) == '>' { return i + 1 }
+    if i - at >= 3 { i } else { at }
+}
+
+/// Parses a mermaid `stateDiagram`. `[*]` is a new unlabeled node each time.
+pub fn parse_state(lines: Vec<str>) -> FlowGraph {
+    let b = FlowBuild.new()
+    let stars: u64 = 0
+    for i in 1..lines.len() { state_line(mut b, lines[i], mut stars) }
+    b.finish()
+}
+
+priv fn state_line(mut b: FlowBuild, line: str, mut stars: u64) {
+    let dir = after_keyword(line, "direction", true)
+    if dir > 0 && is_direction(line[dir..line.len()]) {
+        if b.open.is_empty() { b.set_direction(line[dir..line.len()]) }
+        return
+    }
+    if line == "}" { return b.close_group() }
+    let st = after_keyword(line, "state", false)
+    if st > 0 {
+        let (id, label, opens) = state_decl(line[st..line.len()])
+        if id.is_empty() { return }
+        if opens { return b.open_group(label) }
+        // A bare `state id` or `state fork <<fork>>` declares nothing to draw yet.
+        if line[st..line.len()].starts_with("\"") { let _ = b.node(id, label) }
+        return
+    }
+    let (from, after) = state_ref(line, 0)
+    if after == 0 { return }
+    let arrow = past_space(line, after)
+    if starts_at(line, arrow, "-->") {
+        let to_at = past_space(line, arrow + 3)
+        let (to, end) = state_ref(line, to_at)
+        let colon = past_space(line, end)
+        if end == to_at || (colon < line.len() && line.byte(colon) != ':') { return }
+        let f = state_node(mut b, from, mut stars)
+        let t = state_node(mut b, to, mut stars)
+        b.edge(f, t, if colon < line.len() { line[colon + 1..line.len()].trim() } else { "" })
+        return
+    }
+    // `id : description` names a state.
+    if byte_at(line, arrow) == ':' && arrow + 1 < line.len() && from != "[*]" { let _ = b.node(from, line[arrow + 1..line.len()].trim().clone()) }
+}
+
+/// `"Label" as id {`, `"Label" as id` or `id {`: the id ("" when malformed), its label, and
+/// whether a composite opens.
+priv fn state_decl(rest: str) -> (str, str, bool) {
+    let opens = rest.ends_with("{")
+    let body = (if opens { rest[0..rest.len() - 1] } else { rest[0..rest.len()] }).trim().clone()
+    let label = ""
+    let id = body.clone()
+    if body.starts_with("\"") {
+        let q = find_at(body, 1, "\"")
+        if q >= body.len() { return ("", "", false) }
+        label = body[1..q].clone()
+        let tail = body[q + 1..body.len()].trim().clone()
+        let at = after_keyword(tail, "as", false)
+        if at == 0 { return ("", "", false) }
+        id = tail[at..tail.len()].clone()
+    }
+    if id_end(id, 0) != id.len() { return ("", "", false) }
+    if label.is_empty() { label = id.clone() }
+    (id, label, opens)
+}
+
+/// A state name or `[*]` at `at`, and its end.
+priv fn state_ref(line: str, at: u64) -> (str, u64) {
+    let e = if starts_at(line, at, "[*]") { at + 3 } else { flow_id_end(line, at) }
+    (line[at..e].clone(), e)
+}
+
+priv fn state_node(mut b: FlowBuild, name: str, mut stars: u64) -> u64 {
+    if name != "[*]" { return b.node(name, name) }
+    stars += 1
+    b.node("[*]$stars", "")
+}
+
+/// Trimmed source lines without blanks and `%%` comments.
+pub fn diagram_lines(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in src.lines() {
+        let t = l.trim()
+        if !t.is_empty() && !t.starts_with("%%") { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Where the text after `word` and its blanks starts, or 0 when `line` does not open with `word`.
+priv fn after_keyword(line: str, word: str, any_case: bool) -> u64 {
+    let n = word.len()
+    if line.len() <= n || !is_space_char(line.byte(n)) { return 0 }
+    let hit = if any_case { ascii_lower(line[0..line.floor_char_boundary(n)].clone()) == word } else { line.starts_with(word) }
+    if hit { past_space(line, n) } else { 0 }
+}
+
+priv fn is_direction(s: str) -> bool {
+    let d = ascii_lower(s.trim().clone())
+    d == "td" || d == "tb" || d == "lr" || d == "bt" || d == "rl"
+}
+
+/// `s` trimmed, without the quotes mermaid wraps around text with special characters.
+priv fn unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() > 2 && t.starts_with("\"") && t.ends_with("\"") { t[1..t.len() - 1].trim().clone() } else { t.clone() }
+}
+
+/// `s` trimmed, without the `;` that may end a statement.
+priv fn strip_semicolon(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with(";") { t[0..t.len() - 1].trim().clone() } else { t.clone() }
+}
