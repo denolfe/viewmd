@@ -11,4 +11,5 @@ Package {
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
     ]
     grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
+    toolchain: "0.0.21"
 }
