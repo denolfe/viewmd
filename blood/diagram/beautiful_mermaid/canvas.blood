@@ -1,5 +1,7 @@
 namespace bviewmd
 
+// Ported from beautiful-mermaid (MIT); see README.md in this folder.
+
 /// Drawing surface for diagrams: one code point per cell, row-major. Coordinates are signed
 /// because a layout may aim left of or above the surface.
 pub struct Canvas {

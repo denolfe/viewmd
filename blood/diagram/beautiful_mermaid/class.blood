@@ -1,5 +1,7 @@
 namespace bviewmd
 
+// Ported from beautiful-mermaid (MIT); see README.md in this folder.
+
 @derive(Copy, std.Eq)
 priv enum RelKind { Inherit, Compose, Aggregate, Associate }
 

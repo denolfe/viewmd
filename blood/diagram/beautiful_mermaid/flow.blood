@@ -1,5 +1,7 @@
 namespace bviewmd
 
+// Ported from beautiful-mermaid (MIT); see README.md in this folder.
+
 /// Cells left between flowchart nodes, and blank cells between a node's text and its border.
 @derive(Copy, std.Eq, std.Show)
 pub struct Spacing {

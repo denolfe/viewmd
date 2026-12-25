@@ -1,5 +1,7 @@
 namespace bviewmd
 
+// Ported from beautiful-mermaid (MIT); see README.md in this folder.
+
 pub const NO_GROUP: u64 = 0xffffffffffffffff
 
 /// A flowchart, state diagram or DOT graph, ready to lay out. Nodes are their labels, in order

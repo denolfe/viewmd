@@ -1,5 +1,7 @@
 namespace bviewmd
 
+// Ported from beautiful-mermaid (MIT); see README.md in this folder.
+
 /// How many rows of one entity a relation may touch.
 @derive(Copy, std.Eq)
 priv enum Card { One, ZeroOne, Many, ZeroMany }

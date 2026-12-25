@@ -60,9 +60,9 @@ L (several days), XL (a project). Blood support: what Blood ships today for the 
   too wide. `e` opens the document on screen at the current heading's source line, with viewmd's
   per-editor syntax, quoted command tokens and its `command not found` check.
 - Diagrams (17a, 17b, 18): `mermaid`, `dot` and `graphviz` fences draw as viewmd does, with the same
-  boxes, routes, colors and fit to width. `diagram/` ports the layout of `beautiful-mermaid`, since
-  `pkg/mermaid` covers flowcharts only and lays them out differently. Flowchart, state, sequence,
-  class and ER diagrams draw; other types (`gantt`, `pie`, `xychart-beta`) and DOT records, ports and
+  boxes, routes, colors and fit to width. `diagram/beautiful_mermaid/` ports that library
+  (MIT, credited there), since `pkg/mermaid` covers flowcharts only and lays them out differently.
+  Flowchart, state, sequence, class and ER diagrams draw; other types (`gantt`, `pie`, `xychart-beta`) and DOT records, ports and
   HTML labels show their source, as in viewmd. With the TOC hidden a diagram may use the whole column.
 
 ## Deliberate differences

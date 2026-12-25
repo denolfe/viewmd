@@ -1,7 +1,7 @@
 namespace bviewmd
 
-// Text drawings of mermaid and DOT fences. Layout, routing and box art are ported from
-// beautiful-mermaid 0.1.3 (MIT, see LICENSE here), so a diagram looks the same as in viewmd.
+// Text drawings of mermaid and DOT fences, fitted and colored as in viewmd. The parsers, layout and
+// box art in beautiful_mermaid/ are ported from the library of that name.
 
 /// Spacings to try, loosest first: the gap between nodes shrinks before the blank rows inside
 /// boxes go.
