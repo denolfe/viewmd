@@ -638,21 +638,16 @@ pub fn Viewer.jump(mut s: Viewer, i: u64) {
 }
 
 /// `parent/name` of `path`, resolved against `cwd` when relative, as viewmd labels a file.
-pub fn file_label(path: str, cwd: str) -> str {
+pub fn file_label(path: str, cwd: str, flavor: std.path.PathFlavor = std.path.host_flavor()) -> str {
     if path.is_empty() { return "" }
-    let full = if path.starts_with("/") || cwd.is_empty() { path.clone() } else { "${cwd}/${path}" }
-    let parts: Vec<str> = []
-    for p in full.split("/") {
-        if p.is_empty() || p == "." { continue }
-        if p == ".." {
-            if !parts.is_empty() { parts.truncate(parts.len() - 1) }
-            continue
-        }
-        parts.push(p.clone())
+    let full = resolve_path(cwd, path, flavor)
+    let name: Option<str> = try std.path.file_name_in(flavor, full)
+    let dir: Option<str> = try std.path.parent_in(flavor, full)
+    let parent: Option<str> = try std.path.file_name_in(flavor, dir ?? "")
+    match parent {
+        .Some(p) => "${p}/${name ?? path}",
+        .None => name ?? path,
     }
-    if parts.is_empty() { return path.clone() }
-    let n = parts.len()
-    if n == 1 { parts[0].clone() } else { "${parts[n - 2]}/${parts[n - 1]}" }
 }
 
 /// Visible entries, sidebar width and wrapped rows for terminal width `term_w`.

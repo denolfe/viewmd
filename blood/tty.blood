@@ -1,13 +1,34 @@
 namespace bviewmd
 
-@target(os: "linux", os: "macos")
-priv extern service TtySys {
-    fn dup2(oldfd: i32, newfd: i32) -> i32 fails { std.os.Errno } = "dup2";
-    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+priv const WIN_STD_INPUT_HANDLE: i32 = -10
+priv const WIN_GENERIC_READ_WRITE: u32 = 0xC000_0000
+priv const WIN_SHARE_READ_WRITE: u32 = 3
+priv const WIN_OPEN_EXISTING: u32 = 3
+priv const WIN_INVALID_HANDLE: u64 = std.u64.MAX
+
+@derive(Copy)
+@repr(transparent)
+priv struct WinHandle {
+    priv addr: u64,
 }
 
-/// Points fd 0 at the controlling terminal so keys still arrive after stdin was a pipe.
+priv extern service TtySys {
+    @target(os: "linux", os: "macos")
+    fn dup2(oldfd: i32, newfd: i32) -> i32 fails { std.os.Errno } = "dup2";
+    @target(os: "linux", os: "macos")
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    @target(os: "windows")
+    fn create_file(name: std.ffi.CStr, access: u32, share: u32, security: Option<WinHandle>, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileA";
+    @target(os: "windows")
+    fn set_std_handle(which: i32, handle: Option<WinHandle>) -> i32 = "SetStdHandle";
+}
+
+/// Points standard input at the controlling terminal so keys still arrive after stdin was a pipe.
 pub fn stdin_to_tty() -> bool needs { std.os.FdAtSys, TtySys } {
+    if std.os.target() is .Windows { windows_stdin_to_console() } else { unix_stdin_to_tty() }
+}
+
+priv fn unix_stdin_to_tty() -> bool needs { std.os.FdAtSys, TtySys } {
     try {
         let fd = std.os.FdAtSys.open("/dev/tty", std.os.O_RDWR | std.os.O_CLOEXEC, 0u32)?
         let _ = TtySys.dup2(fd, 0)?
@@ -16,4 +37,12 @@ pub fn stdin_to_tty() -> bool needs { std.os.FdAtSys, TtySys } {
     } catch {
         std.os.Errno { .. } => false,
     }
+}
+
+/// The terminal package reads keys from the standard input handle, so swapping it is enough. The
+/// console handle stays open until exit.
+priv fn windows_stdin_to_console() -> bool needs { TtySys } {
+    let console = TtySys.create_file(c"CONIN\x24", WIN_GENERIC_READ_WRITE, WIN_SHARE_READ_WRITE, .None, WIN_OPEN_EXISTING, 0, 0)
+    if console == 0 || console == WIN_INVALID_HANDLE { return false }
+    TtySys.set_std_handle(WIN_STD_INPUT_HANDLE, .Some(WinHandle { addr: console })) != 0
 }

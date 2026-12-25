@@ -222,7 +222,7 @@ test "an anchor link jumps in place; a file link asks the run loop to open it" {
     let _ = on_key(mut s, key('g'))
     app.draw { mut v => draw(mut s, mut v) }
     assert on_key(mut s, mouse(terminal.MOUSE_PRESS, 3, 3)) is .None
-    assert s.open_pending && s.open_path == "/docs/b.md" && !s.dragging
+    assert s.open_pending && s.open_path == resolve_path("/docs", "b.md") && !s.dragging
 }
 
 test "a followed file shows a trail row; Backspace and crumb clicks return" {

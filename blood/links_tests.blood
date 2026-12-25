@@ -8,11 +8,12 @@ test "anchors are decoded and slugged to match heading ids" {
 }
 
 test "relative markdown links resolve against the document's directory" {
-    assert classify_href("./api.md", "/docs/sub", true) == .File { path: "/docs/sub/api.md", anchor: "" }
-    assert classify_href("../guide.md#Setup", "/docs/sub", true) == .File { path: "/docs/guide.md", anchor: "setup" }
-    assert classify_href("./x.MARKDOWN", "/docs", true) == .File { path: "/docs/x.MARKDOWN", anchor: "" }
-    assert classify_href("./My%20Doc.md", "/docs", true) == .File { path: "/docs/My Doc.md", anchor: "" }
-    assert classify_href("./bad%zz.md", "/docs", true) == .File { path: "/docs/bad%zz.md", anchor: "" }
+    let posix = std.path.PathFlavor.Posix
+    assert classify_href("./api.md", "/docs/sub", true, posix) == .File { path: "/docs/sub/api.md", anchor: "" }
+    assert classify_href("../guide.md#Setup", "/docs/sub", true, posix) == .File { path: "/docs/guide.md", anchor: "setup" }
+    assert classify_href("./x.MARKDOWN", "/docs", true, posix) == .File { path: "/docs/x.MARKDOWN", anchor: "" }
+    assert classify_href("./My%20Doc.md", "/docs", true, posix) == .File { path: "/docs/My Doc.md", anchor: "" }
+    assert classify_href("./bad%zz.md", "/docs", true, posix) == .File { path: "/docs/bad%zz.md", anchor: "" }
 }
 
 test "external, non-markdown, absolute and piped-input links are not followed" {
@@ -34,6 +35,17 @@ test "heading ids slug the source text and number repeats" {
 test "a document's directory resolves its links" {
     assert dir_of("/docs/a.md") == "/docs"
     assert dir_of("/a.md") == "/"
+}
+
+test "windows paths resolve links with either separator" {
+    let win = std.path.PathFlavor.Windows
+    assert dir_of("C:\\docs\\a.md", win) == "C:\\docs"
+    assert dir_of("C:\\a.md", win) == "C:\\"
+    assert classify_href("sub/b.md#top", "C:\\docs", true, win) == .File { path: "C:\\docs\\sub\\b.md", anchor: "top" }
+    assert classify_href("../b.md", "C:\\docs", true, win) == .File { path: "C:\\b.md", anchor: "" }
+    assert classify_href("C:\\b.md", "C:\\docs", true, win) == .Ignore
+    assert resolve_path("C:\\docs", "D:\\a.md", win) == "D:\\a.md"
+    assert resolve_path("C:\\docs", "a.md", win) == "C:\\docs\\a.md"
 }
 
 test "the trail folds its middle into an ellipsis when it is too wide" {

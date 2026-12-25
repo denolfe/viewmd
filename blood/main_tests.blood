@@ -29,4 +29,9 @@ test "file labels are parent/name of the resolved path" {
     assert file_label("../b/c.md", "/x/a") == "b/c.md"
     assert file_label("/c.md", "/x") == "c.md"
     assert file_label("", "/x") == ""
+    assert file_label("x/a/../c.md", "") == "x/c.md"
+    let win = std.path.PathFlavor.Windows
+    assert file_label("a.md", "C:\\u\\docs", win) == "docs/a.md"
+    assert file_label("D:\\x\\a.md", "C:\\u", win) == "x/a.md"
+    assert file_label("C:\\a.md", "C:\\u", win) == "a.md"
 }

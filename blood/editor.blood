@@ -32,7 +32,7 @@ pub fn editor_argv(command: str, file: str, line: u64 = 0) -> Vec<str> {
         out.push(file.clone())
         return out
     }
-    let raw = (try { std.path.file_name(tokens[0])? } catch { std.NotFound { .. } => tokens[0].clone() }).lower()
+    let raw = (try { std.path.file_name_in(std.path.host_flavor(), tokens[0])? } catch { std.NotFound { .. } => tokens[0].clone() }).lower()
     let name = if raw.ends_with(".exe") { raw[0..raw.len() - 4].clone() } else { raw }
     if name == "code" || name == "code-insiders" || name == "codium" || name == "vscodium" || name == "code-oss" {
         out.push("-g")

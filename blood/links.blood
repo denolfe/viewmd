@@ -11,7 +11,7 @@ pub enum LinkTarget {
 
 /// Classifies `href` from a document in directory `dir`. `has_dir` is false for piped input,
 /// whose relative links cannot resolve.
-pub fn classify_href(href: str, dir: str, has_dir: bool) -> LinkTarget {
+pub fn classify_href(href: str, dir: str, has_dir: bool, flavor: std.path.PathFlavor = std.path.host_flavor()) -> LinkTarget {
     if href.starts_with("#") { return .Anchor { id: slugify(percent_decode(href[1..href.len()].clone())) } }
     if has_scheme(href) || href.starts_with("//") { return .Ignore }
     let (raw, frag) = match (try href.find("#")) {
@@ -24,7 +24,7 @@ pub fn classify_href(href: str, dir: str, has_dir: bool) -> LinkTarget {
     if !lower.ends_with(".md") && !lower.ends_with(".markdown") { return .Ignore }
     if path.starts_with("/") || !has_dir { return .Ignore }
     let anchor = if frag.is_empty() { "" } else { slugify(percent_decode(frag)) }
-    .File { path: std.path.normalize(std.path.join(dir, path)), anchor }
+    .File { path: resolve_path(dir, path, flavor), anchor }
 }
 
 /// viewmd's heading id: lowercase, keep `a-z`, digits, spaces and `-`, trim, spaces to `-`.
@@ -77,11 +77,17 @@ pub fn heading_ids(toc: Vec<TocEntry>) -> Vec<str> {
     out
 }
 
+/// `path` against directory `base`; an absolute `path` stands on its own.
+pub fn resolve_path(base: str, path: str, flavor: std.path.PathFlavor = std.path.host_flavor()) -> str {
+    std.path.normalize_in(flavor, std.path.join_in(flavor, base, path))
+}
+
 /// The directory of `path`, for resolving its relative links.
-pub fn dir_of(path: str) -> str {
-    match (try path.rfind("/")) {
-        .Ok(at) => if at == 0 { "/" } else { path[0..at].clone() },
-        .Err(_) => ".",
+pub fn dir_of(path: str, flavor: std.path.PathFlavor = std.path.host_flavor()) -> str {
+    let dir: Option<str> = try std.path.parent_in(flavor, path)
+    match dir {
+        .Some(d) if !d.is_empty() => d,
+        _ => ".",
     }
 }
 

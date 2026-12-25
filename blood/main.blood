@@ -111,7 +111,7 @@ pub fn main() -> u8 {
             .Err(_) => "",
         }
         let label = file_label(a.path, cwd)
-        let abs = if a.path.is_empty() || a.path.starts_with("/") || cwd.is_empty() { a.path.clone() } else { std.path.normalize(std.path.join(cwd, a.path)) }
+        let abs = if a.path.is_empty() || cwd.is_empty() { a.path.clone() } else { resolve_path(cwd, a.path) }
         run_viewer(move src, abs, label, content_max)
     }
 }
