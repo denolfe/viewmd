@@ -1,0 +1,254 @@
+namespace bviewmd
+
+priv fn sample_viewer() -> Viewer {
+    let src = ""
+    for i in 0..50u64 { src.push("line $i\n\n") }
+    Viewer.new(move src)
+}
+
+/// Title, then Install and Usage (with Keys under it), each section 20 paragraphs long.
+priv fn sectioned_viewer() -> Viewer {
+    let src = "# Title\n\n"
+    for name in ["Install", "Usage"] {
+        src.push("## $name\n\n")
+        for i in 0..20u64 { src.push("$name para $i\n\n") }
+        if name == "Usage" {
+            src.push("### Keys\n\n")
+            for i in 0..20u64 { src.push("Keys para $i\n\n") }
+        }
+    }
+    Viewer.new(move src, "docs/guide.md")
+}
+
+priv fn key(code: u32) -> terminal.Event {
+    terminal.Event.Key { code, mods: 0, kind: terminal.KEY_PRESS }
+}
+
+test "draws the first lines of the document" {
+    let s = sample_viewer()
+    let app = tui.TestApp.new<u8>(40, 10)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("line 0")
+    assert !app.contains("line 9")
+}
+
+test "j, G and g move the viewport" {
+    let s = sample_viewer()
+    let app = tui.TestApp.new<u8>(40, 10)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert on_key(mut s, key('j')) is .Redraw
+    assert s.top == 1
+    assert on_key(mut s, key('G')) is .Redraw
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("line 49")
+    assert on_key(mut s, key('g')) is .Redraw
+    assert s.top == 0
+    assert on_key(mut s, key('k')) is .None
+    assert on_key(mut s, key('q')) is .Quit
+}
+
+test "the TOC sits on the right and the status line names the file" {
+    let s = sectioned_viewer()
+    let app = tui.TestApp.new<u8>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    let row = app.row(1)
+    assert row.contains("▾ Title")
+    assert row.find("▾ Title")? > 40
+    assert app.row(19).contains(" bviewmd  docs/guide.md")
+}
+
+test "scrolling past a heading pins its ancestors over the content" {
+    let s = sectioned_viewer()
+    let app = tui.TestApp.new<u8>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    for _ in 0..60u64 { let _ = on_key(mut s, key('j')) }
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.row(0) == "   Title"
+    assert app.row(1).contains("## Usage")
+}
+
+test "n and N jump between headings below their ancestor rows" {
+    let s = sectioned_viewer()
+    let app = tui.TestApp.new<u8>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert on_key(mut s, key('n')) is .Redraw
+    assert s.current() == (1, 1)
+    assert s.top == s.doc.heading_rows[1] - 2
+    let _ = on_key(mut s, key('n'))
+    let _ = on_key(mut s, key('n'))
+    assert s.current() == (3, 2)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.row(0) == "   Title"
+    assert app.row(1).contains("## Usage")
+    assert app.row(3).contains("### Keys")
+    let _ = on_key(mut s, key('N'))
+    assert s.current() == (2, 1)
+}
+
+test "Tab, j and Enter jump from the sidebar; Space collapses" {
+    let s = sectioned_viewer()
+    let app = tui.TestApp.new<u8>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert on_key(mut s, key(terminal.KEY_TAB)) is .Redraw
+    assert s.focus == .Sidebar
+    let _ = on_key(mut s, key('j'))
+    let _ = on_key(mut s, key('j'))
+    assert s.cursor == 2
+    let _ = on_key(mut s, key(' '))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("▸ Usage")
+    assert !app.contains("• Keys")
+    assert on_key(mut s, key(terminal.KEY_ENTER)) is .Redraw
+    assert s.focus == .Viewer
+    assert s.current() == (2, 1)
+}
+
+test "t hides the sidebar and widens the content; ? opens a modal help" {
+    let s = sectioned_viewer()
+    let app = tui.TestApp.new<u8>(80, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    let narrow = s.width
+    let _ = on_key(mut s, key('t'))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert s.width > narrow
+    assert !app.contains("▾ Title")
+    assert on_key(mut s, key('?')) is .Redraw
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Keyboard Shortcuts")
+    assert app.contains("Next / prev heading")
+    assert on_key(mut s, key('j')) is .None
+    assert s.top == 0
+    let _ = on_key(mut s, key(terminal.KEY_ESCAPE))
+    assert !s.help
+}
+
+test "pages move by the terminal height less 2, half pages by half that" {
+    let s = sample_viewer()
+    let app = tui.TestApp.new<u8>(40, 15)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert on_key(mut s, key(' ')) is .Redraw
+    assert s.top == 13
+    assert on_key(mut s, key('d')) is .Redraw
+    assert s.top == 19
+}
+
+priv fn mouse(kind: u8, col: u32, row: u32) -> terminal.Event {
+    terminal.Event.Mouse { kind, button: 0, col, row, mods: 0 }
+}
+
+test "the wheel scrolls the viewer a row per tick" {
+    let s = sample_viewer()
+    let app = tui.TestApp.new<u8>(40, 10)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert on_key(mut s, mouse(terminal.MOUSE_SCROLL_DOWN, 5, 5)) is .Redraw
+    assert on_key(mut s, mouse(terminal.MOUSE_SCROLL_DOWN, 5, 5)) is .Redraw
+    assert s.top == 2
+    let _ = on_key(mut s, mouse(terminal.MOUSE_SCROLL_UP, 5, 5))
+    assert s.top == 1
+}
+
+test "a TOC click jumps and focuses the viewer; an overlay click jumps to its heading" {
+    let s = sectioned_viewer()
+    let app = tui.TestApp.new<u8>(80, 12)
+    app.draw { mut v => draw(mut s, mut v) }
+    s.focus = .Sidebar
+    // TOC row 2 is "Install"; its text sits past the indent and marker.
+    let toc_x = (s.hit_w + 1).to_u32()
+    assert on_key(mut s, mouse(terminal.MOUSE_PRESS, toc_x + 6, 2)) is .Redraw
+    assert s.focus == .Viewer
+    let (cur, _) = s.current()
+    assert cur == 1
+    app.draw { mut v => draw(mut s, mut v) }
+    for _ in 0..5u64 { let _ = on_key(mut s, key('j')) }
+    app.draw { mut v => draw(mut s, mut v) }
+    assert s.hit_sticky.len() > 0
+    let top = s.top
+    let _ = on_key(mut s, mouse(terminal.MOUSE_PRESS, 3, 0))
+    assert s.top < top
+}
+
+test "a drag selects text and the release queues it for the clipboard" {
+    let s = sample_viewer()
+    let app = tui.TestApp.new<u8>(40, 10)
+    app.draw { mut v => draw(mut s, mut v) }
+    let _ = on_key(mut s, mouse(terminal.MOUSE_PRESS, 2, 0))
+    assert on_key(mut s, mouse(terminal.MOUSE_DRAG, 6, 2)) is .Redraw
+    assert !s.sel_marks.is_empty()
+    let _ = on_key(mut s, mouse(terminal.MOUSE_RELEASE, 6, 2))
+    assert s.clip_pending && s.clip == "line 0\nline"
+    // A press elsewhere clears the highlight.
+    assert on_key(mut s, mouse(terminal.MOUSE_PRESS, 0, 5)) is .Redraw
+    assert s.sel_marks.is_empty()
+}
+
+test "a seam drag sets the content width; a double press resets it" {
+    let s = sectioned_viewer()
+    let app = tui.TestApp.new<u8>(80, 12)
+    app.draw { mut v => draw(mut s, mut v) }
+    let seam = (s.hit_w + 1).to_u32()
+    let _ = on_key(mut s, mouse(terminal.MOUSE_PRESS, seam, 4))
+    assert on_key(mut s, mouse(terminal.MOUSE_DRAG, 30, 4)) is .Redraw
+    let _ = on_key(mut s, mouse(terminal.MOUSE_RELEASE, 30, 4))
+    assert s.content_override == 28
+    app.draw { mut v => draw(mut s, mut v) }
+    assert s.hit_w + 1 == 30
+    let _ = on_key(mut s, mouse(terminal.MOUSE_PRESS, 30, 4))
+    let _ = on_key(mut s, mouse(terminal.MOUSE_RELEASE, 30, 4))
+    let _ = on_key(mut s, mouse(terminal.MOUSE_PRESS, 30, 4))
+    let _ = on_key(mut s, mouse(terminal.MOUSE_RELEASE, 30, 4))
+    assert s.content_override == 0
+}
+
+test "m is a no-op flag, as in viewmd" {
+    let s = sample_viewer()
+    assert on_key(mut s, key('m')) is .None
+}
+
+/// A document at /docs/a.md whose first paragraph, under `# A`, links to `b.md` and to its own `## Part`.
+priv fn linked_viewer() -> Viewer {
+    let src = "# A\n\n[next](b.md) [part](#part)\n\n"
+    for i in 0..30u64 { src.push("filler $i\n\n") }
+    src.push("## Part\n\npart body\n")
+    Viewer.new(move src, "/docs/a.md")
+}
+
+test "an anchor link jumps in place; a file link asks the run loop to open it" {
+    let s = linked_viewer()
+    let app = tui.TestApp.new<u8>(60, 12)
+    app.draw { mut v => draw(mut s, mut v) }
+    // Row 3, below the padding row and the H1 pill, reads "  next part".
+    assert on_key(mut s, mouse(terminal.MOUSE_PRESS, 8, 3)) is .Redraw
+    assert s.top > 0 && s.history.is_empty()
+    let _ = on_key(mut s, key('g'))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert on_key(mut s, mouse(terminal.MOUSE_PRESS, 3, 3)) is .None
+    assert s.open_pending && s.open_path == resolve_path("/docs", "b.md") && !s.dragging
+}
+
+test "a followed file shows a trail row; Backspace and crumb clicks return" {
+    let s = linked_viewer()
+    let app = tui.TestApp.new<u8>(60, 12)
+    app.draw { mut v => draw(mut s, mut v) }
+    for _ in 0..4u64 { let _ = on_key(mut s, key('j')) }
+    s.follow_loaded("# B\n\nbody\n", "/docs/b.md", "")
+    app.draw { mut v => draw(mut s, mut v) }
+    assert s.trail() == 1 && s.top == 0 && s.label == "docs/b.md"
+    assert app.contains("docs/a.md › docs/b.md")
+    assert on_key(mut s, key(terminal.KEY_BACKSPACE)) is .Redraw
+    assert s.path == "/docs/a.md" && s.top == 4 && s.trail() == 0
+    s.follow_loaded("# B\n\nbody\n", "/docs/b.md", "")
+    s.follow_loaded("# C\n\nbody\n", "/docs/c.md", "")
+    app.draw { mut v => draw(mut s, mut v) }
+    // The trail row is overlay row 0; "a.md" starts after its 2-column padding.
+    let _ = on_key(mut s, mouse(terminal.MOUSE_PRESS, 3, 0))
+    assert s.path == "/docs/a.md" && s.history.is_empty()
+}
+
+test "the trail row adds a row to the fold offset" {
+    let s = linked_viewer()
+    let (_, bare) = (Viewer.new("# T\n\n## U\n\nx\n", "/d/t.md")).current()
+    s.follow_loaded("# T\n\n## U\n\nx\n", "/d/t.md", "u")
+    let (cur, off) = s.current()
+    assert cur == NO_HEADING || off >= bare
+    assert offset_for(s.toc, 1, s.h1, s.trail()) == offset_for(s.toc, 1, s.h1) + 1
+}

@@ -1,0 +1,79 @@
+namespace bviewmd
+
+priv fn sample_toc() -> Vec<TocEntry> {
+    outline("# Title\n\n## Install `npm`\n\n### Linux\n\n## Usage\n")
+}
+
+test "a heading's parent is the nearest earlier heading of a lower level" {
+    let toc = outline("## A\n\n#### B\n\n### C\n\n# D\n\n### E\n\n## F")
+    let parents: Vec<u64> = []
+    for e in toc { parents.push(e.parent) }
+    assert parents == [NO_HEADING, 0, 0, NO_HEADING, 3, 3]
+    assert toc[1].depth == 1 && toc[4].depth == 1 && toc[3].depth == 0
+}
+
+test "outline keeps levels, plain text and parents" {
+    let toc = sample_toc()
+    assert toc.len() == 4
+    assert toc[1].text == "Install npm"
+    assert toc[0].parent == NO_HEADING
+    assert toc[1].parent == 0
+    assert toc[2].parent == 1
+    assert toc[3].parent == 0
+    assert has_children(toc, 1)
+    assert !has_children(toc, 2)
+}
+
+test "collapsing an entry hides its subtree only" {
+    let toc = sample_toc()
+    let one_closed: Vec<bool> = [true, false, true, true]
+    let root_closed: Vec<bool> = [false, true, true, true]
+    assert visible_entries(toc, one_closed) == [0, 1, 3]
+    assert visible_entries(toc, root_closed) == [0]
+}
+
+test "current heading is the last one at the fold, with its ancestor rows" {
+    let toc = sample_toc()
+    let rows: Vec<u64> = [0, 10, 20, 30]
+    assert resolve_current(toc, rows, 0, true) == (0, 0)
+    // Install (row 10) holds 1 overlay row; Linux (row 20) is current once top + 1 + slack reaches it.
+    assert resolve_current(toc, rows, 17, true) == (1, 1)
+    assert resolve_current(toc, rows, 18, true) == (2, 2)
+    // A frontmatter table above the first heading leaves no heading current until one reaches the fold.
+    let late: Vec<u64> = [12, 20, 30, 40]
+    assert resolve_current(toc, late, 0, true) == (0, 0)
+    assert resolve_current(toc, late, 0, true, true) == (NO_HEADING, 0)
+    assert resolve_current(toc, late, 10, true, true) == (NO_HEADING, 0)
+    assert resolve_current(toc, late, 11, true, true) == (0, 0)
+    // Title and Install are above the viewport; Linux itself is still in view.
+    assert sticky_rows(toc, rows, 2, 18, 2, 9, true) == [0, 1]
+    // Once Linux scrolls off, it joins the stack.
+    assert sticky_rows(toc, rows, 2, 25, 2, 9, true) == [0, 1, 2]
+}
+
+test "a document without an H1 gets the file-label row" {
+    let toc = outline("## A\n\n### B\n")
+    let rows: Vec<u64> = [0, 10]
+    assert offset_for(toc, 1, false) == 2
+    assert sticky_rows(toc, rows, 1, 12, 2, 9, false) == [NO_HEADING, 0, 1]
+    assert sticky_rows(toc, rows, 0, 0, 0, 9, false).is_empty()
+}
+
+test "sidebar width fits visible rows, pill caps included, within 16 and 40 percent" {
+    let toc = sample_toc()
+    // "Install ▐npm▌" is 13 columns, after a 2-column indent and the marker.
+    assert toc_width(toc, [0, 1, 2, 3], 100) == 20
+    assert toc_width(toc, [0, 3], 100) == 16
+    assert toc_width(outline("# A\n"), [0], 100) == 16
+    let wide = outline("# A heading that is far too long for any sidebar\n")
+    assert toc_width(wide, [0], 100) == 40
+}
+
+test "heading parts keep inline code as a pill and cache the depth" {
+    let toc = sample_toc()
+    assert toc[1].parts.len() == 4
+    assert toc[1].parts[2].text == "npm"
+    assert toc[1].parts[2].pen.bg == RGB_CODESPAN_BG
+    assert toc[1].parts[1].text == PILL_LEFT
+    assert toc[2].depth == 2
+}

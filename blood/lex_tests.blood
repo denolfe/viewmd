@@ -1,0 +1,110 @@
+namespace bviewmd
+
+test "fence tags resolve to the filetypes viewmd colors" {
+    assert code_filetype("go") == "go"
+    assert code_filetype("YML") == "yaml"
+    assert code_filetype("htm") == "html"
+    assert code_filetype("zon") == "zig"
+    assert code_filetype("src/main.rs") == "rust"
+    assert code_filetype(".zshrc") == "bash"
+    assert code_filetype("tsx") == "typescript"
+    for other in ["c", "sql", "blood", "py3", "console", "jsonc", "udiff", "xhtml", "markdown", ""] {
+        assert code_filetype(other) == ""
+    }
+    assert grammar_of("toml") == .Toml
+    assert grammar_of("rust") == .Off
+}
+
+test "tags viewmd has no grammar for keep pkg/syntax colors" {
+    for src in ["```c\nchar *s = \"x\";\n```", "```sql\nSELECT 'x';\n```", "```py3\nprint(\"x\")\n```"] {
+        let d = layout(src, 80)
+        let colored = for r in d.runs { if r.pen.fg == RGB_SYN_STRING { break true } } else { false }
+        assert colored
+    }
+}
+
+test "go colors calls, types by position, constants and labels" {
+    assert lexed("go", "func (p *Point) Dist(q Point) float64 {") == "func:K (:P p:V *:P Point:T ):P Dist:F (:P q:V Point:T ):P float64:T {:P"
+    assert lexed("go", "s := &Server{Name: name}") == "s:V :=:P &:P Server:T {:P Name:V ::P name:V }:P"
+    assert lexed("go", "func f(opts ...Option) (int, error)") == "func:K f:F (:P opts:V ...:P Option:T ):P (:P int:T ,:P error:T ):P"
+    assert lexed("go", "const Pi = 3.14") == "const:K Pi:C =:P 3.14:N"
+    assert lexed("go", "import (\n    str \"strings\"\n)") == "import:K (:P | str \"strings\":S | ):P"
+    assert lexed("go", "outer:\n    continue outer") == "outer:L ::P | continue:K outer:L"
+    assert lexed("go", "/* a\nb */ x") == "/* a:# | b */:# x:V"
+}
+
+test "zig colors identifiers as constants except fields, payloads and calls" {
+    assert lexed("zig", "const std = @import(\"std\");") == "const:K std:C =:P @import:K (:P \"std\":S );:P"
+    assert lexed("zig", "for (items) |item| std.debug.print(\"x\", .{item});") == "for:K (:P items:C ):P |:P item:V |:P std:C .:P debug:V .:P print:F (:P \"x\":S ,:P .{:P item:C });:P"
+    assert lexed("zig", "const Color = enum {\n    red,\n};") == "const:K Color:C =:P enum:K {:P | red:V ,:P | };:P"
+    assert lexed("zig", "blk: {\n    break :blk;") == "blk:L ::P {:P | break:K ::P blk:L ;:P"
+    assert lexed("zig", "const c = 'a'; // x") == "const:K c:C =:P 'a' ;:P // x:#"
+}
+
+test "yaml colors keys, scalars by type, anchors and block scalars" {
+    assert lexed("yaml", "name: viewmd # c") == "name:V ::P viewmd:S # c:#"
+    assert lexed("yaml", "- on: true\n  n: 1.5e3") == "-:P on:V ::P true:K | n:V ::P 1.5e3:N"
+    assert lexed("yaml", "a: &x [b, \"c\"]\nd: *x") == "a:V ::P &:P x:L [:P b:S ,:P \"c\":S ]:P | d:V ::P *:P x:L"
+    assert lexed("yaml", "m: |\n  text: here\nk: v") == "m:V ::P |:P | text: here:S | k:V ::P v:S"
+    assert lexed("yaml", "? key\n: v") == "?:P key:V | ::P v:S"
+}
+
+test "toml colors keys, headers, dates and multi-line strings" {
+    assert lexed("toml", "[a.\"b\"] # t") == "[:P a:V .:P \"b\":S ]:P # t:#"
+    assert lexed("toml", "x = { y = 1979-05-27, z = true }") == "x:V =:P {:P y:V =:P 1979-05-27:D ,:P z:V =:P true:K }:P"
+    assert lexed("toml", "arr = [\n  1,\n]") == "arr:V =:P [:P | 1:N ,:P | ]:P"
+    assert lexed("toml", "s = \"\"\"\nmore\"\"\"\"") == "s:V =:P \"\"\":S | more\"\"\"\":S"
+}
+
+test "html colors tags, attributes and their values, not the quotes" {
+    assert lexed("html", "<!doctype html>") == "<!doctype html:C >:P"
+    assert lexed("html", "<a href=\"x\" hidden>Hi &amp;</a>") == "<:P a:K href:V =\" x:S \" hidden:V >:P Hi &amp; </:P a:K >:P"
+    assert lexed("html", "<div\n  id=x>") == "<:P div:K | id:V = x:S >:P"
+    assert lexed("html", "<script>if (a < b) {}</script>") == "<:P script:K >:P if (a < b) {} </:P script:K >:P"
+    assert lexed("html", "<!-- a\nb --> c") == "<!-- a:# | b -->:# c"
+}
+
+test "css colors selectors, properties and values by kind" {
+    assert lexed("css", ".a > #b:hover, li[x=\"1\"] {") == ".:P a:T >:P #:P b:C ::P hover:V ,:P li:K [:P x:K =:P \"1\":S ]:P {:P"
+    assert lexed("css", "a { margin: -2px 0.5em #fff !important; }") == "a:K {:P margin:V ::P -2:N px:S 0.5em:N #:P fff:S !important:K ;:P }:P"
+    assert lexed("css", "b { background: url(x.png) calc(1px / 2); }") == "b:K {:P background:V ::P url:F (:P x.png:V ):P calc:F (:P 1:N px:S /:P 2:N );:P }:P"
+    assert lexed("css", "@media screen and (min-width: 1px) {\n  p { color: red; }\n}") == "@media:K screen and:P (:P min-width:V ::P 1:N px:S ):P {:P | p:K {:P color:V ::P red:V ;:P }:P | }:P"
+    assert lexed("css", "@keyframes spin { from { x: 1; } }") == "@keyframes:K spin:V {:P from:K {:P x:V ::P 1:N ;:P }:P }:P"
+}
+
+/// Lexes `src` line by line as `filetype` and lists its tokens as `text:kind`, lines split by `|`.
+priv fn lexed(filetype: str, src: str) -> str {
+    let lx = Lex { grammar: grammar_of(filetype) }
+    let spans: Vec<TokSpan> = []
+    let out = ""
+    for line in src.lines() {
+        if !out.is_empty() { out = "${out} |" }
+        lex_line(mut lx, line, mut spans)
+        for k in 0..spans.len() {
+            let sp = spans[k]
+            let text = line[sp.start..sp.end].trim()
+            if text.is_empty() { continue }
+            let kind = tok_code(sp.tok)
+            let part = if kind.is_empty() { text.clone() } else { "${text}:${kind}" }
+            out = if out.is_empty() { part } else { "${out} ${part}" }
+        }
+    }
+    out
+}
+
+priv fn tok_code(t: Tok) -> str {
+    match t {
+        .Plain => "",
+        .Punct => "P",
+        .Keyword => "K",
+        .Func => "F",
+        .Str => "S",
+        .StrSpecial => "D",
+        .Number => "N",
+        .Comment => "#",
+        .Type => "T",
+        .Constant => "C",
+        .Variable => "V",
+        .Label => "L",
+    }
+}

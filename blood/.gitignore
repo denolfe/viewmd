@@ -1,0 +1,10 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+!bench/*.exp
+*.o
+*.obj
+/bviewmd

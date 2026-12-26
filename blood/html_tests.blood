@@ -1,0 +1,51 @@
+namespace bviewmd
+
+test "html segments keep text, images and links, and break at block tags" {
+    let segs = html_segments("<p align=\"center\">\n  <a href=\"https://x\"><img src=\"b.svg\" alt=\"Build\" /></a>\n  ok &amp; done</p>\n<div>next</div>")
+    assert segs.len() == 2
+    assert segs[0].kind == .Link && segs[0].src == "https://x"
+    assert segs[0].children[0].kind == .Image && segs[0].children[0].alt == "Build"
+    assert segs[1].text == " ok & done\nnext"
+}
+
+test "script, style and comments vanish; unknown tags keep their text" {
+    assert html_segments("<script>alert(1)</script><style>p{}</style><!-- c -->").is_empty()
+    let segs = html_segments("<custom-element foo=\"bar\">degrades</custom-element>")
+    assert segs.len() == 1 && segs[0].text == "degrades"
+}
+
+test "html with headings or lists becomes markdown" {
+    assert has_block_markdown("<div><h2>T</h2></div>") && !has_block_markdown("<p>x</p>")
+    assert html_to_markdown("<h2>Lifted <em>one</em></h2>\n<ul><li>a</li><li><b>b</b></li></ul>") == "## Lifted *one*\n\n- a\n- **b**"
+    assert html_to_markdown("<ol><li>x</li><li>y</li></ol>") == "1. x\n2. y"
+    assert html_to_markdown("<li><a href=\"u\"> go </a><br><img src=\"i.png\" alt=\"I\"></li>") == "- [go](u)  \n![I](i.png)"
+}
+
+test "details blocks open, nest and close by depth" {
+    let open: Vec<i64> = []
+    assert classify_raw(mut open, "<details>\n<summary>S</summary>") == (.Open, 0)
+    assert classify_raw(mut open, "<details open>") == (.Open, 0)
+    assert classify_raw(mut open, "</details>") == (.Closed, 1)
+    assert classify_raw(mut open, "</details>") == (.Closed, 1)
+    assert open.is_empty()
+    assert classify_raw(mut open, "<details><summary>A</summary>b</details>") == (.Html, 0)
+    assert details_summary("<details>\n<summary><strong>Bold</strong></summary>") == "<strong>Bold</strong>"
+}
+
+test "image-only blocks, attributes and entities" {
+    assert is_img_only("<img src=\"a.gif\" alt=\"A\" width=\"600\"/>\n")
+    assert !is_img_only("<picture><img src=\"a\"></picture>")
+    assert get_attr(" alt='x' data-src=\"y\"", "src", false) == "y"
+    assert get_attr(" src=bare>", "src", false) == "bare" && get_attr(" src=bare", "src", true) == ""
+    assert decode_entities("&lt;a&gt; &#65;&#x42; &bogus; &#xZZ;") == "<a> AB &bogus; &#xZZ;"
+}
+
+test "html blocks render as viewmd does" {
+    let d = layout("# T\n\n<details>\n<summary>Sum</summary>\n\nbody\n\n</details>\n\n<p>a<br>b</p>\n\n<img src=\"s.gif\" alt=\"Shot\"/>\n", 40)
+    assert d.line_text(3) == "  ▾ Sum"
+    assert d.line_text(4) == "      body"
+    assert d.line_text(6) == "  a"
+    assert d.line_text(7) == "  b"
+    assert d.line_text(9) == "  [Image: Shot → s.gif]"
+    assert outline("<div>\n<h2>Lifted</h2>\n</div>\n\n## After\n").len() == 2
+}

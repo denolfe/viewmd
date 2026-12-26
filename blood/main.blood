@@ -1,0 +1,268 @@
+namespace bviewmd
+
+pub const VERSION: str = "0.1.0"
+/// Narrowest render width, matching viewmd's pane minimum.
+priv const MIN_WIDTH: u64 = 20
+priv const MAX_LINES_ERROR: str = "--max-lines requires a positive integer"
+
+priv const HELP_TEXT: str = "
+bviewmd - interactive terminal markdown viewer
+
+Usage: bviewmd [options] [file.md]
+
+Options:
+  -r, --render         One-shot ANSI render to stdout (auto when stdout is not a TTY)
+      --max-lines <n>  Cap rendered output to n lines
+
+  -v, --version        Print version
+  -h, --help           Show this help"
+
+/// Parsed command line. `error` is set when the arguments are malformed.
+pub struct Args {
+    render: bool = false,
+    path: str = "",
+    max_lines: u64 = 0,
+    help: bool = false,
+    version: bool = false,
+    error: str = "",
+}
+
+pub fn parse_args(words: Vec<str>) -> Args {
+    let a = Args {}
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i]
+        i += 1
+        if w == "--render" || w == "-r" {
+            a.render = true
+        } else if w == "--help" || w == "-h" {
+            a.help = true
+        } else if w == "--version" || w == "-v" {
+            a.version = true
+        } else if w == "--max-lines" || w.starts_with("--max-lines=") {
+            let raw = if w == "--max-lines" {
+                if i >= words.len() { return Args { error: MAX_LINES_ERROR } }
+                i += 1
+                words[i - 1].clone()
+            } else {
+                w[12..w.len()].clone()
+            }
+            let n = positive_int(raw)
+            if n == 0 { return Args { error: MAX_LINES_ERROR } }
+            a.max_lines = n
+        } else if w.starts_with("-") && w != "-" {
+            return Args { error: "unknown option '${w}' (run bviewmd --help)" }
+        } else if a.path.is_empty() && w != "-" {
+            a.path = w.clone()
+        }
+    }
+    a
+}
+
+/// Digits only, above zero; anything else is 0.
+pub fn positive_int(raw: str) -> u64 {
+    if raw.is_empty() { return 0 }
+    for k in 0..raw.len() { if raw.byte(k) < '0' || raw.byte(k) > '9' { return 0 } }
+    let n: Option<u64> = try std.num.parse_u64(raw)
+    n ?? 0
+}
+
+/// Render row cap: the flag, then `FZF_PREVIEW_LINES`, then the config; 0 means no cap.
+pub fn resolve_max_lines(flag: u64, fzf_lines: str, config: u64 = 0) -> u64 {
+    if flag > 0 { return flag }
+    let fzf = positive_int(fzf_lines)
+    if fzf > 0 { fzf } else { config }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let a = parse_args(std.os.args())
+        if !a.error.is_empty() {
+            std.sys.Stdio.eprintln("bviewmd: ${a.error}")
+            return 1
+        }
+        if a.help { return print_out("${HELP_TEXT}\n") }
+        if a.version { return print_out("${VERSION}\n") }
+        let piped = a.path.is_empty() && !std.sys.Stdio.is_tty(0)
+        if a.path.is_empty() && !piped {
+            std.sys.Stdio.eprintln("Usage: bviewmd <file.md>  (or pipe markdown via stdin; see bviewmd --help)")
+            return 1
+        }
+        let src = if piped { read_stdin() } else { read_file(a.path) }
+        let .Some(src) = src else { return 1 }
+        let (config, warnings) = load_config()
+        for w in warnings { std.sys.Stdio.eprintln(w) }
+        let content_max = if config.width > 0 { std.num.max(config.width, MIN_WIDTH) } else { CONTENT_MAX }
+        if a.render || !std.sys.Stdio.is_tty(1) {
+            let fzf_lines = std.sys.Env.var("FZF_PREVIEW_LINES") ?? ""
+            let cap = resolve_max_lines(a.max_lines, fzf_lines, config.max_lines)
+            let term_w = render_width()
+            let doc = layout(src, std.num.min(content_max, term_w), !a.path.is_empty(), 0, 0, term_w)
+            let out = if cap > 0 { doc.to_ansi(cap) } else { doc.to_ansi() }
+            return print_out(out)
+        }
+        if piped && !(provide { std.os.FdAtSys, TtySys } { stdin_to_tty() }) {
+            std.sys.Stdio.eprintln("bviewmd: no terminal for keys")
+            return 1
+        }
+        // Without a working directory the label and link base fall back to the path as given.
+        let cwd = match (try std.sys.cwd()) {
+            .Ok(c) => c,
+            .Err(_) => "",
+        }
+        let label = file_label(a.path, cwd)
+        let abs = if a.path.is_empty() || cwd.is_empty() { a.path.clone() } else { resolve_path(cwd, a.path) }
+        run_viewer(move src, abs, label, content_max)
+    }
+}
+
+/// The piped document; `None` after reporting a read error.
+priv fn read_stdin() -> Option<str> needs { std.sys.Stdio } {
+    let bytes = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bviewmd: cannot read stdin: ${read_reason(kind)}")
+            return .None
+        },
+    }
+    let text: Option<str> = try bytes.to_str()
+    if text is .Some(t) { return .Some(t) }
+    std.sys.Stdio.eprintln("bviewmd: cannot read stdin: not UTF-8")
+    .None
+}
+
+/// The file at `path`; `None` after reporting a read error.
+priv fn read_file(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("bviewmd: cannot read '${path}': ${read_reason(kind)}")
+            .None
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bviewmd: cannot read '${path}': not UTF-8")
+            .None
+        },
+    }
+}
+
+/// Writes to stdout. A closed pipe (`bviewmd -r file | head`) is a clean exit; other write
+/// errors are not.
+priv fn print_out(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+/// viewmd's wording for the common read errors.
+priv fn read_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .IsDir => "is a directory",
+        .NotDir => "not a directory",
+        _ => kind.message(),
+    }
+}
+
+/// `FZF_PREVIEW_COLUMNS`, then the terminal width, then 80; at least 20.
+priv fn render_width() -> u64 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    if std.sys.Env.var("FZF_PREVIEW_COLUMNS") is .Some(v) {
+        let n: Option<u64> = try std.num.parse_u64(v)
+        if n is .Some(cols) && cols > 0 { return std.num.max(cols, MIN_WIDTH) }
+    }
+    if !std.sys.Stdio.is_tty(1) { return 80 }
+    let ws = try std.os.term_winsize(1)
+    match ws {
+        .Ok(w) if w.cols > 0 => std.num.max(w.cols.to_u64(), MIN_WIDTH),
+        _ => 80,
+    }
+}
+
+/// Runs the TUI until quit. `e` leaves the TUI, runs the editor, reloads the file, and
+/// starts a fresh runtime, since a `Runtime` serves one `tui.run`.
+priv fn run_viewer(move src: str, path: str, label: str, content_max: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+    // The tick lets a status message expire with no input.
+    let config = tui.RunConfig { title: "bviewmd", mouse: true, tick_ms: 250 }
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(inbox)
+    let state = Viewer.new(move src, path)
+    state.label = label.clone()
+    state.content_max = content_max
+    while true {
+        let (cols, rows) = match (try std.os.term_winsize(1)) {
+            .Ok(w) => (w.cols, w.rows),
+            .Err(_) => (80u16, 24u16),
+        }
+        let rt = tui.Runtime.new<u8>(cols, rows, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let waker = wake.waker()
+        let status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw_then_finish(mut s, mut v, inbox, waker) },
+            { mut s, move _ => s.finish_layout() },
+            { mut s, ev, _ => flush_edit(mut s, flush_open(mut s, flush_copy(mut s, on_key(mut s, ev)))) },
+        )
+        if status != 0 { return 1 }
+        if !state.edit { return 0 }
+        state.edit = false
+        // The editor opens the document on screen, which a link may have swapped in.
+        let err = open_editor(state.path, state.edit_line())
+        if !err.is_empty() { state.say(err, false) }
+        let fresh = try { std.sys.Fs.read_text(state.path)? } catch {
+            std.sys.IoError { .. } => state.src.clone(),
+            std.Malformed { .. } => state.src.clone(),
+        }
+        state.reload(move fresh)
+    }
+    0
+}
+
+/// Draws, and after a head layout queues the message that finishes it. The run loop paints this
+/// frame before it reads the message, so the first rows show before the full layout runs.
+priv fn draw_then_finish(mut s: Viewer, mut v: tui.View<u8>, inbox: std.sync.Channel<u8>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    draw(mut s, mut v)
+    if !s.head_pending { return }
+    s.head_pending = false
+    let _ = inbox.try_send(1u8)
+    let _ = waker.wake()
+}
+
+/// Copies the text a mouse release left, then reports it as viewmd does.
+priv fn flush_copy(mut s: Viewer, act: tui.Action) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !s.clip_pending { return act }
+    s.clip_pending = false
+    let r = copy_to_clipboard(s.clip)
+    let msg = copy_status(r, utf16_len(s.clip))
+    if !msg.is_empty() { s.say(msg, r is .Copied) }
+    .Redraw
+}
+
+/// Reads the file a link click asked for and shows it, or reports viewmd's error.
+priv fn flush_open(mut s: Viewer, act: tui.Action) -> tui.Action needs { std.sys.Fs } {
+    if !s.open_pending { return act }
+    s.open_pending = false
+    let path = s.open_path.clone()
+    let src: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if src is .Some(text) {
+        s.follow_loaded(text, path, s.open_anchor.clone())
+    } else {
+        s.say("Cannot open ${file_label(path, "")}", false)
+    }
+    .Redraw
+}
+
+/// Keeps the viewer up with an error when the editor binary is missing, as viewmd does.
+priv fn flush_edit(mut s: Viewer, act: tui.Action) -> tui.Action needs { std.sys.Env, std.sys.Fs } {
+    if !s.edit { return act }
+    let err = missing_editor()
+    if err.is_empty() { return act }
+    s.edit = false
+    s.say(err, false)
+    .Redraw
+}

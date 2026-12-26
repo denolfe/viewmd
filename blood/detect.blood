@@ -1,0 +1,234 @@
+namespace bviewmd
+
+/// Guesses the language of an untagged code block, or "". Precision over recall: a rule fires
+/// only on syntax near-unique to one language, so logs and trees stay plain. Rules follow
+/// viewmd's `detect-lang.ts`, in the same order.
+pub fn detect_lang(text: str) -> str {
+    if text.starts_with("#!") { return shebang_lang(first_line(text)) }
+    let start = text.trim_start()
+    if start.starts_with("$ ") && start.len() > 2 && start.byte(2) != ' ' { return "bash" }
+    if is_json(text) { return "json" }
+    if is_html(start, text) { return "html" }
+    let lines = text.lines()
+    for l in lines { if is_go_package(l) { return "go" } }
+    for l in lines { if is_python_line(l) { return "python" } }
+    for l in lines { if is_rust_line(l) { return "rust" } }
+    let has_table = false
+    let has_pair = false
+    for l in lines {
+        if is_toml_table(l) { has_table = true }
+        if is_toml_pair(l) { has_pair = true }
+    }
+    if has_table && has_pair { return "toml" }
+    ""
+}
+
+/// Interpreter from a `#!` line, as GitHub Linguist reads it: `env` flags and `K=V` pairs are
+/// skipped and version suffixes dropped.
+priv fn shebang_lang(line: str) -> str {
+    let words = split_ws(line[2..line.len()].clone())
+    if words.is_empty() { return "" }
+    let name = base_name(words[0])
+    if name == "env" {
+        name = ""
+        for k in 1..words.len() {
+            let w = words[k]
+            if !w.starts_with("-") && !w.contains("=") {
+                name = w.clone()
+                break
+            }
+        }
+    }
+    let end = name.len()
+    if end > 0 && name.byte(end - 1) >= '0' && name.byte(end - 1) <= '9' {
+        while end > 0 && ((name.byte(end - 1) >= '0' && name.byte(end - 1) <= '9') || name.byte(end - 1) == '.') { end -= 1 }
+    }
+    let n = name[0..end].clone()
+    if n == "sh" || n == "bash" || n == "zsh" || n == "dash" || n == "ksh" { return "bash" }
+    if n == "python" { return "python" }
+    if n == "node" { return "javascript" }
+    if n == "bun" || n == "deno" || n == "tsx" || n == "ts-node" { return "typescript" }
+    ""
+}
+
+priv fn is_json(text: str) -> bool {
+    let t = text.trim()
+    if !t.starts_with("{") && !t.starts_with("[") { return false }
+    try {
+        let _ = std.json.decode<std.json.Value>(t)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv const HTML_TAGS: [str; 20] = ["html", "head", "body", "div", "span", "p", "a", "img", "br", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "table", "script"]
+
+/// The first line opens a known lowercase tag, which rules out components and generics.
+/// `={` marks a JSX expression attribute.
+priv fn is_html(start: str, text: str) -> bool {
+    if start.lower().starts_with("<!doctype html") { return true }
+    if text.contains("={") { return false }
+    if start.starts_with("<!--") { return true }
+    if !start.starts_with("<") { return false }
+    let names: Vec<str> = []
+    for t in HTML_TAGS { names.push(t.clone()) }
+    names.push("style")
+    for name in names {
+        let n = name.len()
+        if start.len() > n + 1 && start[1..n + 1] == name {
+            let c = start.byte(n + 1)
+            if c == ' ' || c == '/' || c == '>' || c == '\t' || c == '\n' { return true }
+        }
+    }
+    false
+}
+
+/// `package x` alone on a line: Java's clause has a dotted path and a semicolon.
+priv fn is_go_package(line: str) -> bool {
+    let l = line.trim_end()
+    if !l.starts_with("package ") { return false }
+    let name = l[8..l.len()].clone()
+    !name.is_empty() && is_word(name) && (name.byte(0) == '_' || (name.byte(0) >= 'a' && name.byte(0) <= 'z'))
+}
+
+priv fn is_python_line(line: str) -> bool {
+    let l = line.trim_end()
+    let def_at: u64 = if l.starts_with("def ") { 4 } else if l.starts_with("async def ") { 10 } else { 0 }
+    if def_at > 0 {
+        let (name, rest) = take_word(l[def_at..l.len()].clone())
+        return !name.is_empty() && rest.starts_with("(") && rest.contains(")") && rest.ends_with(":")
+    }
+    if l.starts_with("from ") {
+        let rest = l[5..l.len()].clone()
+        let sp = index_of_str(rest, " import ")
+        if sp == NOT_FOUND || sp == 0 { return false }
+        let module = rest[0..sp].clone()
+        let after = rest[sp + 8..rest.len()].clone()
+        return is_dotted(module) && !after.is_empty() && is_word_byte(after.byte(0))
+    }
+    if l.starts_with("class ") {
+        let (name, rest) = take_word(l[6..l.len()].clone())
+        if name.is_empty() { return false }
+        return rest == ":" || (rest.starts_with("(") && rest.ends_with("):"))
+    }
+    false
+}
+
+/// `fn name(..)` with an optional `-> T` and `{`: Zig's bare return type does not match.
+priv fn is_rust_line(line: str) -> bool {
+    let l = line.trim_end()
+    if l.starts_with("use ") && l.ends_with(";") {
+        let path = l[4..l.len() - 1].clone()
+        let sep = index_of_str(path, "::")
+        if sep == NOT_FOUND || !is_word(path[0..sep].clone()) { return false }
+        for i in sep..path.len() {
+            let c = path.byte(i)
+            if !is_word_byte(c) && c != ':' && c != '{' && c != '}' && c != ',' && c != ' ' && c != '*' { return false }
+        }
+        return true
+    }
+    let s = if l.starts_with("pub ") { l[4..l.len()].clone() } else { l.clone() }
+    if !s.starts_with("fn ") { return false }
+    let (name, rest) = take_word(s[3..s.len()].clone())
+    if name.is_empty() { return false }
+    let r = rest
+    if r.starts_with("<") {
+        let gt = last_index_of(r, '>')
+        if gt == NOT_FOUND { return false }
+        r = r[gt + 1..r.len()].clone()
+    }
+    if !r.starts_with("(") { return false }
+    let close = last_index_of(r, ')')
+    if close == NOT_FOUND { return false }
+    let tail = r[close + 1..r.len()].trim().clone()
+    tail.is_empty() || tail == "{" || tail.starts_with("->")
+}
+
+priv fn is_toml_table(line: str) -> bool {
+    let l = line.trim_end()
+    if l.len() < 3 || !l.starts_with("[") || !l.ends_with("]") { return false }
+    for i in 1..l.len() - 1 {
+        let c = l.byte(i)
+        if !is_word_byte(c) && c != '.' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn is_toml_pair(line: str) -> bool {
+    let eq = index_of_str(line, "=")
+    if eq == NOT_FOUND || eq == 0 { return false }
+    let key = line[0..eq].trim_end().clone()
+    if key.is_empty() { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !is_word_byte(c) && c != '.' && c != '-' { return false }
+    }
+    let val = line[eq + 1..line.len()].trim_start().clone()
+    !val.is_empty()
+}
+
+priv const NOT_FOUND: u64 = 18446744073709551615u64
+
+priv fn index_of_str(s: str, needle: str) -> u64 {
+    match (try s.find(needle)) {
+        .Ok(at) => at,
+        .Err(_) => NOT_FOUND,
+    }
+}
+
+priv fn last_index_of(s: str, c: u8) -> u64 {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == c { return i }
+    }
+    NOT_FOUND
+}
+
+/// Leading identifier of `s` and the rest.
+priv fn take_word(s: str) -> (str, str) {
+    let end: u64 = 0
+    while end < s.len() && is_word_byte(s.byte(end)) { end += 1 }
+    (s[0..end].clone(), s[end..s.len()].clone())
+}
+
+priv fn is_word(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if !is_word_byte(s.byte(i)) { return false } }
+    true
+}
+
+priv fn is_dotted(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if !is_word_byte(s.byte(i)) && s.byte(i) != '.' { return false } }
+    true
+}
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+        let j = i
+        while j < s.len() && s.byte(j) != ' ' && s.byte(j) != '\t' { j += 1 }
+        if j > i { out.push(s[i..j].clone()) }
+        i = j
+    }
+    out
+}
+
+priv fn base_name(path: str) -> str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    path[at..path.len()].clone()
+}
+
+priv fn first_line(s: str) -> str {
+    let end = index_of_str(s, "\n")
+    if end == NOT_FOUND { s.clone() } else { s[0..end].clone() }
+}

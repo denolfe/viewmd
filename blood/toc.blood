@@ -1,0 +1,249 @@
+namespace bviewmd
+
+/// Marks "no heading": no current heading, no TOC cursor, or the file-label sticky row.
+pub const NO_HEADING: u64 = 18446744073709551615u64
+/// Slack rows below the fold that still count as "at the fold", matching viewmd.
+pub const PIN_TOP_OFFSET: u64 = 1
+/// Columns of a TOC row before its text: marker glyph and one space.
+pub const TOC_MARKER_W: u64 = 2
+/// Sidebar columns outside the widest row: 1 padding each side, 1 spare.
+priv const TOC_PADDING: u64 = 3
+priv const TOC_MIN_W: u64 = 16
+
+/// One heading in document order. `parent` is the nearest earlier heading of a lower level;
+/// `depth` counts its ancestors. `parts` is the text styled as the TOC and the sticky rows show
+/// it: inline code and key caps as pills, `NO_INK` where the surface supplies the color.
+pub struct TocEntry {
+    level: u64,
+    text: str,
+    parent: u64,
+    depth: u64 = 0,
+    parts: Vec<Run> = [],
+    /// The heading's source text, which its id slugs as viewmd's does.
+    raw: str = "",
+    /// 1-based source line, 0 when the heading has none (it came from HTML).
+    line: u64 = 0,
+}
+
+/// Headings of `src`, in the same order `layout` records their rows.
+pub fn outline(src: str) -> Vec<TocEntry> {
+    let toc: Vec<TocEntry> = []
+    let open: Vec<i64> = []
+    let fm = split_frontmatter(src)
+    let body = if fm.body > 0 { src[fm.body..src.len()].clone() } else { src.clone() }
+    outline_into(mut toc, mut open, body)
+    link_parents(mut toc)
+    number_lines(mut toc, src, fm.body)
+    toc
+}
+
+/// Sets each entry's parent to the nearest earlier entry of a lower level, and its depth. The
+/// stack holds the open entries, levels rising, so the pass is linear in the heading count.
+priv fn link_parents(mut toc: Vec<TocEntry>) {
+    let open: Vec<u64> = []
+    for i in 0..toc.len() {
+        while !open.is_empty() && toc[open[open.len() - 1]].level >= toc[i].level { open.truncate(open.len() - 1) }
+        let parent = if open.is_empty() { NO_HEADING } else { open[open.len() - 1] }
+        toc[i].parent = parent
+        toc[i].depth = if parent == NO_HEADING { 0 } else { toc[parent].depth + 1 }
+        open.push(i)
+    }
+}
+
+/// Turns each heading's byte offset in the body into its 1-based line in `src`, counting the
+/// frontmatter, for the editor's `{line}`.
+priv fn number_lines(mut toc: Vec<TocEntry>, src: str, body_at: u64) {
+    let bs: [u8] = src
+    let at: u64 = 0
+    let line: u64 = 1
+    for i in 0..toc.len() {
+        if toc[i].line == NO_LINE { toc[i].line = 0; continue }
+        let to = std.num.min(body_at + toc[i].line, bs.len())
+        while at < to {
+            if bs[at] == 10u8 { line += 1 }
+            at += 1
+        }
+        toc[i].line = line
+    }
+}
+
+/// Adds the headings of `src`, including those of HTML blocks `layout` re-reads as markdown.
+priv fn outline_into(mut toc: Vec<TocEntry>, mut open: Vec<i64>, src: str) {
+    md.parse_events(src, .Gfm) { batch, mut sc =>
+        for i in 0..batch.events.len() {
+            let ev = batch.events[i]
+            if ev is .Raw { text } {
+                let html = bytes_str(text.slice(batch.text))
+                let (kind, _) = classify_raw(mut open, html)
+                if kind == .Lift { outline_lifted(mut toc, html_to_markdown(html)) }
+            }
+            if ev is .Heading { level, text } { push_entry(mut toc, level, text.slice(batch.text), mut sc, batch.sources[i].start) }
+        }
+    }
+}
+
+/// Headings of markdown lifted from HTML. Its tags are stripped, so it holds no HTML to lift.
+/// They have no source line: viewmd's lexer sees them only as HTML.
+priv fn outline_lifted(mut toc: Vec<TocEntry>, src: str) {
+    md.parse_events(src, .Gfm) { batch, mut sc =>
+        for ev in batch.events {
+            if ev is .Heading { level, text } { push_entry(mut toc, level, text.slice(batch.text), mut sc, NO_LINE) }
+        }
+    }
+}
+
+/// `at` is the heading's byte offset in the body, which `number_lines` makes a line.
+priv fn push_entry(mut toc: Vec<TocEntry>, level: u64, text: [u8], mut sc: md.Inlines, at: u64) {
+    let st = Inl { pens: [Pen {}] }
+    sc.parse(text) { iev => on_toc_inline(mut st, iev) }
+    let plain = ""
+    for r in st.segs { if !is_pill_cap(r) { plain.push(r.text) } }
+    toc.push(TocEntry { level, text: plain, parent: NO_HEADING, depth: 0, parts: move st.segs, raw: bytes_str(text), line: at })
+}
+
+priv const NO_LINE: u64 = 0xffffffffffffffff
+
+pub fn has_h1(toc: Vec<TocEntry>) -> bool {
+    for e in toc { if e.level == 1 { return true } }
+    false
+}
+
+/// Whether entry `i` has children: only a deeper heading can directly follow its parent.
+pub fn has_children(toc: Vec<TocEntry>, i: u64) -> bool {
+    i + 1 < toc.len() && toc[i + 1].parent == i
+}
+
+/// Root-to-`i` lineage, `i` included.
+pub fn chain(toc: Vec<TocEntry>, i: u64) -> Vec<u64> {
+    let up: Vec<u64> = []
+    let at = i
+    while at != NO_HEADING {
+        up.push(at)
+        at = toc[at].parent
+    }
+    up.reverse()
+    up
+}
+
+/// Entries shown in the sidebar: collapsed subtrees are pruned. Descendants of an entry are the
+/// contiguous run of deeper entries after it, so one skip level is enough.
+pub fn visible_entries(toc: Vec<TocEntry>, expanded: Vec<bool>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let skip_level: u64 = 0
+    for i in 0..toc.len() {
+        let lvl = toc[i].level
+        if skip_level > 0 && lvl > skip_level { continue }
+        skip_level = 0
+        out.push(i)
+        if !expanded[i] && has_children(toc, i) { skip_level = lvl }
+    }
+    out
+}
+
+/// Sidebar width: the widest visible row plus padding, at least 16 and at most 40% of `term_w`.
+pub fn toc_width(toc: Vec<TocEntry>, visible: Vec<u64>, term_w: u64) -> u64 {
+    let widest: u64 = 0
+    for i in visible {
+        widest = std.num.max(widest, toc_indent(toc[i].level) + TOC_MARKER_W + runs_cols(toc[i].parts))
+    }
+    std.num.min(term_w * 2 / 5, std.num.max(TOC_MIN_W, widest + TOC_PADDING))
+}
+
+pub fn toc_indent(level: u64) -> u64 {
+    if level > 1 { 2 * (level - 1) } else { 0 }
+}
+
+/// Rows the sticky overlay covers once `i` is current and in view: its ancestors, plus the
+/// file-label row when the document has no H1, and the trail row (`trail`, 0 or 1) after a link.
+pub fn offset_for(toc: Vec<TocEntry>, i: u64, h1: bool, trail: u64 = 0) -> u64 {
+    let n = toc[i].depth
+    trail + (if n > 0 && !h1 { n + 1 } else { n })
+}
+
+/// Last heading whose row is at or above `fold` (plus slack), else the first heading, or
+/// `NO_HEADING` when a frontmatter table sits above them all (it is viewmd's topmost heading).
+pub fn near_top(rows: Vec<u64>, fold: u64, front: bool = false) -> u64 {
+    if rows.is_empty() { return NO_HEADING }
+    let k = first_at_or_after(rows, fold + PIN_TOP_OFFSET + 1)
+    if k > 0 { k - 1 } else if front { NO_HEADING } else { 0 }
+}
+
+/// Current heading at scroll `top`. Heading and overlay height depend on each other, so this
+/// iterates to a fixed point and stops if an offset repeats (a shallow heading at a deep one's fold).
+priv fn resolve_current(toc: Vec<TocEntry>, rows: Vec<u64>, top: u64, h1: bool, front: bool = false, trail: u64 = 0) -> (u64, u64) {
+    if rows.is_empty() { return (NO_HEADING, 0) }
+    let offset: u64 = 0
+    let seen: Vec<u64> = []
+    while true {
+        let at = near_top(rows, top + offset, front)
+        let next = if at == NO_HEADING { 0 } else { offset_for(toc, at, h1, trail) }
+        if next == offset || seen.contains(next) { break }
+        seen.push(offset)
+        offset = next
+    }
+    (near_top(rows, top + offset, front), offset)
+}
+
+/// Sticky rows for `current`: its chain minus every heading in view below the overlay. A leading
+/// `NO_HEADING` is the file-label row of a document without an H1.
+pub fn sticky_rows(toc: Vec<TocEntry>, rows: Vec<u64>, current: u64, top: u64, offset: u64, height: u64, h1: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if current == NO_HEADING { return out }
+    let lo = first_at_or_after(rows, top + offset)
+    let hi = first_at_or_after(rows, top + height)
+    let lineage = chain(toc, current)
+    let any_hidden = false
+    for i in lineage { if i < lo || i >= hi { any_hidden = true } }
+    if !any_hidden { return out }
+    if !h1 { out.push(NO_HEADING) }
+    for i in lineage {
+        if i < lo || i >= hi { out.push(i) }
+    }
+    out
+}
+
+/// Index of the first row at or after `y` (binary search; `rows` ascend).
+priv fn first_at_or_after(rows: Vec<u64>, y: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if rows[mid] < y { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// A half-block cap of a code or key-cap pill: drawn in the pill's background color.
+priv fn is_pill_cap(r: Run) -> bool {
+    (r.text == PILL_LEFT || r.text == PILL_RIGHT) && (r.pen.fg == RGB_CODESPAN_BG || r.pen.fg == RGB_KBD_BG)
+}
+
+
+/// Heading text as viewmd's `MutedInline` shows it: links flattened, images by alt text, code
+/// and key caps as pills.
+priv fn on_toc_inline(mut st: Inl, ev: md.Inline) {
+    let top = st.pens[st.pens.len() - 1]
+    match ev {
+        .Text { text } | .Autolink { text, .. } => st.segs.push(Run { text: bytes_str(text), pen: top }),
+        .Code { text } => push_pill(mut st.segs, bytes_str(text), Pen { fg: RGB_CODESPAN_FG, bg: RGB_CODESPAN_BG, ..top }, top),
+        .Html { text } => {
+            let t = bytes_str(text).lower()
+            if t == "<kbd>" || t == "</kbd>" { on_inline_html(mut st, t, top) }
+        },
+        .Open { tag } => st.pens.push(match tag {
+            .Strong => Pen { bold: true, ..top },
+            .Em => Pen { italic: true, ..top },
+            .Del => top,
+        }),
+        .Image { dest, .. } => {
+            st.img_dest = bytes_str(dest)
+            st.img_at = st.segs.len()
+        },
+        .EndImage => {
+            if st.segs.len() == st.img_at { st.segs.push(Run { text: st.img_dest.clone(), pen: top }) }
+        },
+        .Close { .. } => pen_pop(mut st.pens),
+        .Break { .. } => st.segs.push(Run { text: " ", pen: top }),
+        _ => (),
+    }
+}

@@ -1,0 +1,34 @@
+namespace bviewmd
+
+test "frontmatter needs a leading --- line and a closing --- line" {
+    let s = split_frontmatter("---\ntitle: A\n---  \nbody\n")
+    assert s.body == 19 && s.inner == "title: A"
+    assert split_frontmatter("---\n---\ntext").body == 8
+    assert split_frontmatter("--- \ntitle: A\n---\n").body == 0
+    assert split_frontmatter("---\nno close\n").body == 0
+    assert split_frontmatter("text\n---\n").body == 0
+}
+
+test "frontmatter rows: inline values, keyed blocks, and a keyless stray row" {
+    let rows = parse_frontmatter("title: A  \ntags:\n  - x\n  - y\nweird line\n")
+    assert rows.len() == 3
+    assert rows[0].key == "title" && rows[0].lines == ["A"]
+    assert rows[1].key == "tags" && rows[1].lines == ["- x", "- y"]
+    assert rows[2].key == "" && rows[2].lines == ["weird line"]
+    assert parse_frontmatter("  \n").is_empty()
+}
+
+test "frontmatter values wrap at the last space, else hard" {
+    assert wrap_plain("one two three", 7) == ["one two", "three"]
+    assert wrap_plain("abcdefghij", 4) == ["abcd", "efgh", "ij"]
+    assert wrap_plain("", 5) == [""]
+}
+
+test "frontmatter renders as a key/value table" {
+    let d = layout("---\na: b\n---\n\ntext\n", 40)
+    assert d.line_text(0) == "  ┌───┬──────────────────────────────┐"
+    assert d.line_text(1) == "  │ a │ b                            │"
+    assert d.line_text(4) == ""
+    assert d.line_text(5) == "  text"
+    assert outline("---\ntitle: x\n---\n# H\n").len() == 1
+}

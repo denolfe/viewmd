@@ -1,0 +1,267 @@
+namespace bviewmd
+
+/// The rows a `tag` fence draws in `room` columns; empty when its source shows.
+priv fn drawn(tag: str, src: str, room: u64 = 96) -> Vec<str> {
+    let .Some(rows) = draw_diagram(tag, src, room) else { return [] }
+    [runs_text(r) for r in rows]
+}
+
+priv fn mermaid(src: str, room: u64 = 96) -> Vec<str> { drawn("mermaid", src, room) }
+
+/// Whether some row of `rows` holds `text`.
+priv fn shows(rows: Vec<str>, text: str) -> bool {
+    for r in rows { if r.contains(text) { return true } }
+    false
+}
+
+priv fn color_of(tag: str, src: str, text: str) -> u32 {
+    let .Some(rows) = draw_diagram(tag, src, 96) else { return NO_INK }
+    for row in rows { for run in row { if run.text.contains(text) { return run.pen.fg } } }
+    NO_INK
+}
+
+test "a flowchart draws nodes in a row with labeled edges" {
+    assert mermaid("graph LR\nA[Start]-->B{Ok?}\nB -->|yes| C") == [
+        "┌───────┐     ┌─────┐     ┌───┐",
+        "│       │     │     │     │   │",
+        "│ Start ├────►│ Ok? ├─yes►│ C │",
+        "│       │     │     │     │   │",
+        "└───────┘     └─────┘     └───┘",
+    ]
+}
+
+test "a top-down flowchart routes a second child around the first" {
+    assert mermaid("graph TD\nA --> B\nA --> C") == [
+        "┌───┐",
+        "│   │",
+        "│ A ├───────┐",
+        "│   │       │",
+        "└─┬─┘       │",
+        "  │         │",
+        "  │         │",
+        "  │         │",
+        "  │         │",
+        "  ▼         ▼",
+        "┌───┐     ┌───┐",
+        "│   │     │   │",
+        "│ B │     │ C │",
+        "│   │     │   │",
+        "└───┘     └───┘",
+    ]
+}
+
+test "a bottom-up flowchart flips its lines but not its text" {
+    let r = mermaid("graph BT\nA -->|save v^| B")
+    assert shows(r, "save v^")
+    assert shows(r, "▲")
+    assert r[2].contains("B")
+}
+
+test "a subgraph frames its nodes, and edges cross the frame" {
+    assert mermaid("graph LR\nsubgraph one [Box]\nA --> B\nend\nB --> C") == [
+        "┌─────────────────┐",
+        "│       Box       │",
+        "│                 │",
+        "│                 │",
+        "│ ┌───┐     ┌───┐ │   ┌───┐",
+        "│ │   │     │   │ │   │   │",
+        "│ │ A ├────►│ B ├─┼──►│ C │",
+        "│ │   │     │   │ │   │   │",
+        "│ └───┘     └───┘ │   └───┘",
+        "│                 │",
+        "└─────────────────┘",
+    ]
+}
+
+test "every way to write an edge label and an arrow reads the same" {
+    let want = mermaid("graph LR\nA -->|text| B")
+    for edge in ["A-->|text|B", "A -- text --> B", "A -. text .-> B", "A == text ==> B", "A ---->|text| B"] {
+        assert mermaid("graph LR\n$edge") == want
+    }
+}
+
+test "styling lines draw nothing" {
+    let want = mermaid("graph LR\nA --> B")
+    assert mermaid("%% note\ngraph LR;\nA --> B\nstyle A fill:#fff\nlinkStyle 0 stroke:red\nclassDef x fill:red\nclass A x\nclick A href") == want
+}
+
+test "quoted text may hold brackets" {
+    let r = mermaid("graph LR\nA[\"list[0]\"] --> B(\"f(x)\")")
+    assert shows(r, "│ list[0] ├────►│ f(x) │")
+}
+
+test "a wide character takes two cells, so borders line up" {
+    let r = mermaid("graph LR\nA[開始]-->B")
+    assert r[0] == "┌──────┐     ┌───┐"
+    assert r[2] == "│ 開始 ├────►│ B │"
+}
+
+test "a drawing too wide for its room closes its gaps, then drops its padding" {
+    let src = "graph LR\nA[Alpha]-->B[Beta]-->C[Gamma]"
+    assert mermaid(src)[2] == "│ Alpha ├────►│ Beta ├────►│ Gamma │"
+    assert mermaid(src, 34)[2] == "│ Alpha ├──►│ Beta ├──►│ Gamma │"
+    // Below the tightest spacing it stays at that one, and the layout clips it.
+    assert mermaid(src, 10) == [
+        "┌─────┐ ┌────┐ ┌─────┐",
+        "│Alpha├►│Beta├►│Gamma│",
+        "└─────┘ └────┘ └─────┘",
+    ]
+}
+
+test "a state diagram draws its start as an empty box" {
+    let r = mermaid("stateDiagram-v2\ndirection LR\n[*] --> Idle\nIdle --> Run : go")
+    assert r[2] == "│  ├────►│ Idle ├─go─►│ Run │"
+}
+
+test "a sequence diagram draws calls, replies and calls to self" {
+    assert mermaid("sequenceDiagram\nA->>parent: hi\nparent-->>A: ok\nparent->>parent: self") == [
+        " ┌───┐  ┌────────┐",
+        " │ A │  │ parent │",
+        " └─┬─┘  └────┬───┘",
+        "   │         │",
+        "   │   hi    │",
+        "   │─────────▶",
+        "   │         │",
+        "   │   ok    │",
+        "   ◀╌╌╌╌╌╌╌╌╌│",
+        "   │         │",
+        "   │         ├───┐",
+        "   │         │   │ self",
+        "   │         ◀───┘",
+        "   │         │",
+        " ┌─┴─┐  ┌────┴───┐",
+        " │ A │  │ parent │",
+        " └───┘  └────────┘",
+    ]
+}
+
+test "sequence blocks and notes frame their messages" {
+    let r = mermaid("sequenceDiagram\nloop each\nA->>B: hi\nend\nNote over A,B: done")
+    assert shows(r, "┌loop [each]")
+    assert shows(r, "│ done │")
+}
+
+test "a class diagram puts the parent on top, whichever way the arrow is written" {
+    let want = [
+        "┌────────┐",
+        "│ Animal │",
+        "└────────┘",
+        "     △",
+        "   ┌─┘",
+        "   │",
+        "┌─────┐",
+        "│ Dog │",
+        "└─────┘",
+        "",
+        "",
+    ]
+    assert mermaid("classDiagram\nAnimal <|-- Dog") == want
+    assert mermaid("classDiagram\nDog --|> Animal") == want
+}
+
+test "class members show as name and type, attributes above methods" {
+    let r = mermaid("classDiagram\nclass Dog {\n+String name\n+bark() void\n}")
+    assert r[3] == "│ +name: String │"
+    assert r[5] == "│ +bark: void   │"
+}
+
+test "an ER diagram draws keys and both ways to write a crow's foot" {
+    let r = mermaid("erDiagram\nA }o--|| B : has\nA {\nint id PK\n}")
+    assert r[3] == "│ PK int id │"
+    assert shows(r, "has")
+    assert shows(r, "╟")
+}
+
+test "DOT draws as the same flowchart in mermaid" {
+    let want = mermaid("graph LR\na -->|x y| b[Bee]")
+    assert drawn("dot", "digraph g { rankdir=LR; a->b [label=\"x\\ny\"]; b [label=\"Bee\"]; }") == want
+    assert drawn("graphviz", "strict digraph { rankdir=\"LR\" a -> b [label=\"x y\"] /* c */ b [label=Bee] }") == want
+}
+
+test "a DOT cluster draws as a subgraph" {
+    let r = drawn("dot", "digraph { subgraph cluster_x { label=\"Core\"; a; } a -> b }")
+    assert shows(r, "Core")
+}
+
+test "what cannot be drawn shows its source" {
+    for src in ["", "pie\n\"a\": 1", "gantt\ntitle x", "graph LR", "graph XX\nA-->B", "sequenceDiagram", "classDiagram", "erDiagram"] {
+        assert mermaid(src).is_empty()
+    }
+    for src in ["", "digraph {", "digraph { a [shape=record, label=\"x|y\"] }", "digraph { a:p -> b }", "digraph { a [label=<b>] }", "not dot"] {
+        assert drawn("dot", src).is_empty()
+    }
+    assert rows(layout("```mermaid\npie\n```", 40))[0] == "  ┌─ mermaid ───┐"
+}
+
+test "a line break inside a DOT string reads as a space" {
+    assert shows(drawn("dot", "digraph { a [label=\"x\r\ny\"]; }"), "│ x y │")
+}
+
+test "malformed links with multi-byte characters are skipped" {
+    assert shows(mermaid("erDiagram\nA ||--|| B : ok\nC |o|é{ D : bad"), "ok")
+    assert !shows(mermaid("erDiagram\nA ||--|| B : ok\nC |o|é{ D : bad"), "bad")
+}
+
+test "each box takes the next hue, and a repeated box keeps its own" {
+    let src = "graph LR\nA --> B"
+    assert color_of("mermaid", src, "A") == DIAGRAM_HUES[0]
+    assert color_of("mermaid", src, "B") == DIAGRAM_HUES[1]
+    assert color_of("mermaid", src, "────") == RGB_DIAGRAM_LINE
+    assert color_of("mermaid", src, "►") == RGB_DIAGRAM_ARROW
+    // The head and foot boxes of an actor share a hue.
+    let .Some(r) = draw_diagram("mermaid", "sequenceDiagram\nA->>B: hi", 96) else { assert false }
+    let foot = r.len() - 2
+    assert r[1][1].pen.fg == r[foot][1].pen.fg
+}
+
+test "a diagram may run past the prose width up to the breakout width" {
+    let src = "word word word word\n\n```mermaid\ngraph LR\nA[Alpha]-->B[Beta]-->C[Gamma]\n```"
+    let narrow = rows(layout(src, 24))
+    let wide = rows(layout(src, 24, true, 0, 60))
+    assert shows(narrow, "│Alpha├►│Beta├►│Gamma│")
+    assert shows(wide, "│ Alpha ├────►│ Beta ├────►│ Gamma │")
+    assert narrow[0] == wide[0]
+    assert layout(src, 24).diagrams && !layout("text", 24).diagrams
+}
+
+test "a diagram past the edge clips there" {
+    let d = layout("```mermaid\ngraph LR\nA[Alpha]-->B[Beta]-->C[Gamma]\n```", 20)
+    for i in 0..d.line_count() { assert cols(d.line_text(i)) <= 20 }
+    // Render mode fits to the prose width but may use the whole terminal.
+    let open = rows(layout("```mermaid\ngraph LR\nA[Alpha]-->B[Beta]-->C[Gamma]\n```", 20, true, 0, 0, 60))
+    assert open[1] == "  │Alpha├►│Beta├►│Gamma│"
+}
+
+test "diagrams nest in lists and quotes" {
+    let r = rows(layout("- item\n\n  ```mermaid\n  graph LR\n  A-->B\n  ```\n\n> ```dot\n> graph { a }\n> ```", 60))
+    assert shows(r, "      │ A ├────►│ B │")
+    assert shows(r, "  ▌   │ a │")
+}
+
+test "search finds and marks text inside a diagram" {
+    let d = layout("top\n\n```mermaid\ngraph LR\nA[Alpha]-->B[Beta]\n```", 60)
+    let ms = find_matches(d, "beta")
+    assert match_rows(ms) == [4]
+    // The inset, then "│ Alpha ├────►│ ".
+    assert match_marks(d, ms, 0) == [Mark { row: 4, c0: 18, c1: 22, current: true }]
+}
+
+test "a head layout with diagrams matches the full layout" {
+    let part = "text\n\n```mermaid\ngraph LR\nA-->B\n```\n\n"
+    assert head_matches(part.repeat(100), 40)
+}
+
+test "hiding the TOC lets a diagram use the whole column" {
+    let s = Viewer.new("# T\n\n## U\n\n```mermaid\ngraph LR\nA[Alpha Alpha]-->B[Beta Beta]-->C[Gamma Gamma]-->D[Delta Delta]\n```\n", "docs/a.md")
+    let app = tui.TestApp.new<u8>(90, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    let shown = s.breakout
+    let _ = on_key(mut s, key('t'))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert s.breakout > shown
+    assert app.contains("│ Alpha Alpha ├────►│ Beta Beta ├────►│ Gamma Gamma ├────►│ Delta Delta │")
+    let _ = on_key(mut s, key('t'))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert s.breakout == shown
+    assert !app.contains("│ Alpha Alpha ├────►")
+}

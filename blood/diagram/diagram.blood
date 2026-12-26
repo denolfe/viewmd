@@ -1,0 +1,159 @@
+namespace bviewmd
+
+// Text drawings of mermaid and DOT fences, fitted and colored as in viewmd. The parsers, layout and
+// box art in beautiful_mermaid/ are ported from the library of that name.
+
+/// Spacings to try, loosest first: the gap between nodes shrinks before the blank rows inside
+/// boxes go.
+priv const SPACINGS: [Spacing; 5] = [
+    Spacing { gap: 5, pad: 1 },
+    Spacing { gap: 3, pad: 1 },
+    Spacing { gap: 2, pad: 1 },
+    Spacing { gap: 2, pad: 0 },
+    Spacing { gap: 1, pad: 0 },
+]
+
+pub fn is_diagram_tag(tag: str) -> bool { tag == "mermaid" || tag == "dot" || tag == "graphviz" }
+
+/// Rows of styled runs for a `tag` fence holding `src`: the loosest drawing at most `room`
+/// columns wide, else the tightest. `None` when the source is not a diagram this can draw.
+pub fn draw_diagram(tag: str, src: str, room: u64) -> Option<Vec<Vec<Run>>> {
+    if tag != "mermaid" {
+        let .Some(g) = parse_dot(src) else { return .None }
+        return fit_flow(g, room)
+    }
+    let lines = diagram_lines(src)
+    if lines.is_empty() { return .None }
+    let head = ascii_lower(lines[0])
+    let fixed = if head == "sequencediagram" {
+        draw_sequence(lines)
+    } else if head == "classdiagram" {
+        draw_class(lines)
+    } else if head == "erdiagram" {
+        draw_er(lines)
+    } else if head == "statediagram" || head == "statediagram-v2" {
+        return fit_flow(parse_state(lines), room)
+    } else {
+        let .Some(g) = parse_flowchart(lines) else { return .None }
+        return fit_flow(g, room)
+    }
+    if fixed is .Some(c) { .Some(paint(c)) } else { .None }
+}
+
+priv fn fit_flow(g: FlowGraph, room: u64) -> Option<Vec<Vec<Run>>> {
+    let best: Option<Canvas> = .None
+    for sp in SPACINGS {
+        let c = draw_flow(g, sp)
+        if c is .None { continue }
+        best = move c
+        if best is .Some(b) { if ink_width(b) <= room { break } }
+    }
+    if best is .Some(c) { .Some(paint(c)) } else { .None }
+}
+
+/// Columns up to the last inked cell of any row.
+priv fn ink_width(c: Canvas) -> u64 {
+    let w: i64 = 0
+    for y in 0..c.h { w = std.num.max(w, row_end(c, y)) }
+    w.to_u64()
+}
+
+priv fn row_end(c: Canvas, y: i64) -> i64 {
+    let e = c.w
+    while e > 0 && c.get(e - 1, y) == BLANK { e -= 1 }
+    e
+}
+
+// ---- Color
+
+/// The canvas as runs. Each innermost box, border and text, takes the next node hue, keyed by
+/// its text so a repeated node keeps its hue; other glyphs are colored by role. Frames around
+/// other boxes stay line-colored.
+priv fn paint(c: Canvas) -> Vec<Vec<Run>> {
+    let hues = box_hues(c)
+    let out: Vec<Vec<Run>> = []
+    for y in 0..c.h {
+        let row: Vec<Run> = []
+        let text = ""
+        let fg = NO_INK
+        for x in 0..row_end(c, y) {
+            let ch = c.get(x, y)
+            if ch == WIDE_TAIL { continue }
+            let hue = hues[(y * c.w + x).to_u64()]
+            // Blanks join the run before them, so runs stay few.
+            let want = if ch == BLANK { fg } else if hue != NO_INK { hue } else { role_color(ch) }
+            if want != fg {
+                push_run(mut row, text.clone(), Pen { fg })
+                text = ""
+                fg = want
+            }
+            std.text.push_scalar(mut text, ch)
+        }
+        push_run(mut row, text, Pen { fg })
+        out.push(row)
+    }
+    out
+}
+
+priv fn role_color(ch: u32) -> u32 {
+    if is_arrow(ch) { return RGB_DIAGRAM_ARROW }
+    if ch >= 0x2500u32 && ch <= 0x257fu32 { RGB_DIAGRAM_LINE } else { RGB_FG }
+}
+
+priv fn is_arrow(ch: u32) -> bool {
+    ch == HEAD_UP || ch == HEAD_DOWN || ch == HEAD_LEFT || ch == HEAD_RIGHT || ch == TIP_LEFT || ch == TIP_RIGHT
+}
+
+/// Per cell, the hue of the innermost box over it, or `NO_INK`.
+priv fn box_hues(c: Canvas) -> Vec<u32> {
+    let out: Vec<u32> = [NO_INK for _ in 0..c.cells.len()]
+    let boxes = find_boxes(c)
+    let seen = Map.new<str, u64>()
+    for b in boxes {
+        let holds = for i in boxes { if i.x0 > b.x0 && i.x1 < b.x1 && i.y0 > b.y0 && i.y1 < b.y1 { break true } } else { false }
+        if holds { continue }
+        let text = box_text(c, b)
+        let k = seen.lookup(text) ?? seen.len()
+        seen.insert(text, k)
+        let hue = DIAGRAM_HUES[k % DIAGRAM_HUES.len()]
+        for y in b.y0..b.y1 + 1 { for x in b.x0..b.x1 + 1 { out[(y * c.w + x).to_u64()] = hue } }
+    }
+    out
+}
+
+/// Closed boxes, by row then column of their top left corner. Edges join box borders, so a
+/// border may hold tees, crosses and arrowheads.
+priv fn find_boxes(c: Canvas) -> Vec<Area> {
+    let out: Vec<Area> = []
+    for y in 0..c.h {
+        for x in 0..c.w {
+            if c.get(x, y) != CORNER_TL { continue }
+            let r = x + 1
+            while is_top_border(c.get(r, y)) { r += 1 }
+            if r == x + 1 || c.get(r, y) != CORNER_TR { continue }
+            let b = y + 1
+            while is_side_border(c.get(x, b)) { b += 1 }
+            if c.get(x, b) == CORNER_BL && c.get(r, b) == CORNER_BR { out.push(Area { x0: x, y0: y, x1: r, y1: b }) }
+        }
+    }
+    out
+}
+
+priv fn is_top_border(ch: u32) -> bool { ch == LINE_H || ch == TEE_D || ch == TEE_U || ch == CROSS || ch == HEAD_UP || ch == HEAD_DOWN }
+
+priv fn is_side_border(ch: u32) -> bool {
+    ch == LINE_V || ch == TEE_R || ch == TEE_L || ch == CROSS || ch == HEAD_LEFT || ch == HEAD_RIGHT || ch == TIP_LEFT || ch == TIP_RIGHT
+}
+
+priv fn box_text(c: Canvas, b: Area) -> str {
+    let out = ""
+    for y in b.y0 + 1..b.y1 {
+        for x in b.x0 + 1..b.x1 {
+            let ch = c.get(x, y)
+            if ch == WIDE_TAIL { continue }
+            if ch != BLANK { std.text.push_scalar(mut out, ch) } else if !out.is_empty() && !out.ends_with(" ") { out.push(" ") }
+        }
+        if !out.is_empty() && !out.ends_with(" ") { out.push(" ") }
+    }
+    out
+}
