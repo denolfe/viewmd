@@ -68,14 +68,14 @@ jobs:
       - name: Install Blood
         if: runner.os != 'Windows'
         run: |
-          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_INSTALLER_SHA/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          curl -fsSL --retry 5 "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_INSTALLER_SHA/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Install Blood on Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_INSTALLER_SHA/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP/install.ps1"
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_INSTALLER_SHA/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP/install.ps1" -MaximumRetryCount 5 -RetryIntervalSec 5
           & "$env:RUNNER_TEMP/install.ps1" -Version $env:BLOOD_VERSION -NoPathUpdate
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
       - name: Install musl
