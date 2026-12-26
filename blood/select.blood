@@ -1,0 +1,184 @@
+namespace bviewmd
+
+pub const SEL_EDGE: u64 = 0xffffffffffffffff
+
+/// A drag selection: the press (anchor) and the pointer (focus), in document rows and columns.
+@derive(Copy, std.Eq, std.Show)
+pub struct Sel {
+    ar: u64,
+    ac: u64,
+    fr: u64,
+    fc: u64,
+}
+
+/// Selected bytes `[s, e)` of block `block`; `y` and `x` place them as OpenTUI orders texts.
+@derive(Copy, std.Eq, std.Show)
+pub struct Pick {
+    block: u64,
+    s: u64,
+    e: u64,
+    y: u64,
+    x: u64,
+}
+
+/// What OpenTUI selects: each text whose box meets the drag's rectangle gives its bytes between
+/// the anchor and the focus, each placed in that text (`local_offset`). A list marker is a text
+/// of its own. A backward range keeps the anchor's character.
+pub fn picks(d: Doc, sel: Sel) -> Vec<Pick> {
+    let out: Vec<Pick> = []
+    let top = std.num.min(sel.ar, sel.fr)
+    let bot = std.num.max(sel.ar, sel.fr)
+    let left = std.num.min(sel.ac, sel.fc)
+    let right = std.num.max(sel.ac, sel.fc)
+    for k in 0..d.blocks.len() {
+        let blk = d.blocks[k]
+        if blk.spans.is_empty() { continue }
+        for part in 0..2 {
+            let (lo, hi): (u64, u64) = if part == 0 { (0, blk.lead) } else { (blk.lead, blk.text.len()) }
+            if lo >= hi { continue }
+            let (y, y1, x0, x1) = extent(blk, lo, hi)
+            if y == SEL_EDGE || y1 < top || y > bot || right < x0 || left >= x1 { continue }
+            let (first, last) = shown_range(blk, lo, hi)
+            let a = local_offset(blk, lo, hi, y, y1, x0, sel.ar, sel.ac, first, last)
+            let f = local_offset(blk, lo, hi, y, y1, x0, sel.fr, sel.fc, first, last)
+            if a == f { continue }
+            let (s, e) = if f > a { (a, f) } else if a < last { (f, a + char_len(blk.text.byte(a))) } else { (f, a) }
+            out.push(Pick { block: k, s, e, y, x: x0 })
+        }
+    }
+    out
+}
+
+/// The copied text: picks on one line join bare, ordered by column; lines join with newlines.
+/// A pick's own newlines start further lines below its first row, as OpenTUI counts them.
+pub fn selected_text(d: Doc, ps: Vec<Pick>) -> str {
+    let segs: Vec<(u64, u64, str)> = []
+    for p in ps {
+        let text = d.blocks[p.block].text[p.s..p.e].clone()
+        let i: u64 = 0
+        for line in text.split("\n") {
+            segs.push((p.y + i, p.x, line.clone()))
+            i += 1
+        }
+    }
+    sort_segs(mut segs)
+    let out = ""
+    for i in 0..segs.len() {
+        if i > 0 { out.push(if segs[i].0 == segs[i - 1].0 { "" } else { "\n" }) }
+        out.push(segs[i].2)
+    }
+    strip_pills(out)
+}
+
+/// Highlight cells of the picks, sorted by row.
+pub fn pick_marks(d: Doc, ps: Vec<Pick>) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for p in ps {
+        let blk = d.blocks[p.block]
+        for i in 0..blk.spans.len() {
+            let sp = blk.spans[i]
+            if sp.end <= p.s || sp.start >= p.e { continue }
+            let a = std.num.max(sp.start, p.s)
+            let z = std.num.min(sp.end, p.e)
+            let c0 = sp.col + cols(blk.text[sp.start..a].clone())
+            // A selection that runs on past a soft wrap also paints the space the wrap hid.
+            let next = if i + 1 < blk.spans.len() { blk.spans[i + 1].start } else { sp.end }
+            let gap = if p.e > sp.end && next > sp.end { cols(blk.text[sp.end..next].clone()) } else { 0 }
+            out.push(Mark { row: sp.row, c0, c1: c0 + cols(blk.text[a..z].clone()) + gap, current: false })
+        }
+    }
+    sort_marks(mut out)
+    out
+}
+
+/// Whether cell `(row, col)` lies in a text's box, where OpenTUI starts a selection.
+pub fn hits_text(d: Doc, row: u64, col: u64) -> bool {
+    for blk in d.blocks {
+        if blk.spans.is_empty() || blk.spans[0].row > row || blk.spans[blk.spans.len() - 1].row < row { continue }
+        for part in 0..2 {
+            let (lo, hi): (u64, u64) = if part == 0 { (0, blk.lead) } else { (blk.lead, blk.text.len()) }
+            if lo >= hi { continue }
+            let (y, y1, x0, x1) = extent(blk, lo, hi)
+            if y != SEL_EDGE && row >= y && row <= y1 && col >= x0 && col < x1 { return true }
+        }
+    }
+    false
+}
+
+/// Pill caps are painted cells, not text; viewmd drops them from a copy.
+pub fn strip_pills(s: str) -> str { s.replace(PILL_LEFT, "").replace(PILL_RIGHT, "") }
+
+/// JavaScript's `length`: UTF-16 units, the count viewmd reports.
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let len = char_len(s.byte(at))
+        n += if len == 4 { 2 } else { 1 }
+        at += len
+    }
+    n
+}
+
+/// First and last rows of bytes `[lo, hi)` and the box columns `[x0, x1)` of their text. Prose
+/// texts stretch to the right edge; a table cell keeps to its column.
+priv fn extent(blk: Block, lo: u64, hi: u64) -> (u64, u64, u64, u64) {
+    let y = SEL_EDGE
+    let y1: u64 = 0
+    let x0 = SEL_EDGE
+    for sp in blk.spans {
+        if sp.end <= lo || sp.start >= hi { continue }
+        if y == SEL_EDGE { y = sp.row }
+        y1 = sp.row
+        x0 = std.num.min(x0, sp.col + cols(blk.text[sp.start..std.num.max(sp.start, lo)].clone()))
+    }
+    if blk.x1 > 0 { return (y, y1, blk.x0, blk.x1) }
+    let x1 = if lo == 0 && blk.lead > 0 { x0 + cols(blk.text[0..blk.lead].clone()) } else { SEL_EDGE }
+    (y, y1, x0, x1)
+}
+
+/// Where point `(pr, pc)` falls in the text of bytes `[lo, hi)`, as OpenTUI places it: left of
+/// the box or above it is the start, below it the end, else the first character at or after it.
+priv fn local_offset(blk: Block, lo: u64, hi: u64, y: u64, y1: u64, x0: u64, pr: u64, pc: u64, first: u64, last: u64) -> u64 {
+    if pc < x0 || pr < y { return first }
+    if pr > y1 { return last }
+    for sp in blk.spans {
+        if sp.end <= lo || sp.start >= hi || sp.row < pr { continue }
+        if sp.row > pr { return std.num.max(sp.start, lo) }
+        let at = std.num.max(sp.start, lo)
+        let col = sp.col + cols(blk.text[sp.start..at].clone())
+        let stop = std.num.min(sp.end, hi)
+        while at < stop {
+            if col >= pc { return at }
+            let len = char_len(blk.text.byte(at))
+            col += cols(blk.text[at..at + len].clone())
+            at += len
+        }
+    }
+    last
+}
+
+/// First and end bytes of `[lo, hi)` that rows show.
+priv fn shown_range(blk: Block, lo: u64, hi: u64) -> (u64, u64) {
+    let first = SEL_EDGE
+    let last = lo
+    for sp in blk.spans {
+        if sp.end <= lo || sp.start >= hi { continue }
+        if first == SEL_EDGE { first = std.num.max(sp.start, lo) }
+        last = std.num.min(sp.end, hi)
+    }
+    (if first == SEL_EDGE { lo } else { first }, last)
+}
+
+/// Insertion sort by line then column; segments arrive nearly sorted.
+priv fn sort_segs(mut segs: Vec<(u64, u64, str)>) {
+    for i in 1..segs.len() {
+        let j = i
+        while j > 0 && (segs[j - 1].0 > segs[j].0 || (segs[j - 1].0 == segs[j].0 && segs[j - 1].1 > segs[j].1)) {
+            let t = segs[j - 1].clone()
+            segs[j - 1] = segs[j].clone()
+            segs[j] = t
+            j -= 1
+        }
+    }
+}

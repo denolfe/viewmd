@@ -1,0 +1,155 @@
+name: blood
+
+on:
+  push:
+    branches: [main]
+    paths: ['blood/**', 'test/**', '.github/workflows/blood.yml']
+  pull_request:
+    branches: [main]
+    paths: ['blood/**', 'test/**', '.github/workflows/blood.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_INSTALLER_SHA: f3fc22cb0beab5bef698feaf274a7d472deb61af # v0.0.23
+
+jobs:
+  build:
+    name: ${{ matrix.id }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: darwin-arm64
+            runs-on: macos-26
+            target: macos-arm64
+          # Blood has no compiler for Intel Macs, and its split objects do not assemble for them;
+          # full LTO makes one object.
+          - id: darwin-x64
+            runs-on: macos-26
+            target: macos-x64
+            flags: --lto full
+            cross: true
+          # Static musl binaries run on any distribution, whatever its glibc.
+          - id: linux-x64
+            runs-on: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            cpu: generic
+          - id: linux-arm64
+            runs-on: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            cpu: generic
+          - id: win32-x64
+            runs-on: windows-2025
+            target: windows-x64
+            cpu: generic
+            exe: .exe
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: blood
+    env:
+      BIN: bviewmd${{ matrix.exe }}
+      # The oldest macOS that has the wait calls Blood's runtime imports.
+      MACOSX_DEPLOYMENT_TARGET: '14.4'
+    steps:
+      # The Windows image converts line endings on checkout, which would change the fixtures.
+      - run: git config --global core.autocrlf false
+        working-directory: .
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Read the compiler version that package.blood pins
+        run: |
+          echo "BLOOD_VERSION=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)" >> "$GITHUB_ENV"
+      - name: Install Blood
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL --retry 5 "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_INSTALLER_SHA/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Blood on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_INSTALLER_SHA/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP/install.ps1" -MaximumRetryCount 5 -RetryIntervalSec 5
+          & "$env:RUNNER_TEMP/install.ps1" -Version $env:BLOOD_VERSION -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - name: Install musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld musl-dev
+
+      - run: blood pkg fetch
+      - run: blood check
+      # Fails on warnings; advice only prints.
+      - if: matrix.id == 'linux-x64'
+        run: blood lint
+      - if: ${{ !matrix.cross }}
+        run: blood test
+
+      - name: Build
+        env:
+          CPU: ${{ matrix.cpu }}
+        run: |
+          # By default a binary needs an x64 CPU from 2013 or an arm64 one from 2018.
+          if [ -n "$CPU" ]; then export BLOOD_CPU="$CPU"; fi
+          blood build --release --target ${{ matrix.target }} ${{ matrix.flags }} -o "$BIN"
+      - name: Check that the binary is static
+        if: runner.os == 'Linux'
+        run: |
+          if readelf -l "$BIN" | grep INTERP; then exit 1; fi
+      - name: Render every fixture
+        if: ${{ !matrix.cross }}
+        run: sh render_fixtures.sh "./$BIN" ../rendered
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bviewmd-${{ matrix.id }}
+          path: blood/bviewmd${{ matrix.exe }}
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !matrix.cross }}
+        with:
+          name: rendered-${{ matrix.id }}
+          path: rendered
+          if-no-files-found: error
+          retention-days: 1
+
+  run-darwin-x64:
+    needs: build
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bviewmd-darwin-x64
+          path: blood
+      # Artifacts lose the executable bit.
+      - run: chmod +x bviewmd && sh render_fixtures.sh ./bviewmd ../rendered
+        working-directory: blood
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rendered-darwin-x64
+          path: rendered
+          if-no-files-found: error
+          retention-days: 1
+
+  # Every platform must render the same bytes, so a miscompile on one of them shows here.
+  compare:
+    needs: [build, run-darwin-x64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: rendered-*
+      - run: |
+          for id in darwin-arm64 darwin-x64 linux-arm64 win32-x64; do
+            echo "$id"
+            diff -r rendered-linux-x64 "rendered-$id"
+          done

@@ -1,0 +1,177 @@
+namespace bviewmd
+
+/// One frontmatter table row. `lines` holds one wrapped-to-be value line for `key: value`,
+/// or the child lines of a `key:` block; `key` is empty for the stray-lines row.
+pub struct FrontRow {
+    key: str,
+    lines: Vec<str>,
+}
+
+/// Byte offset where the markdown body starts, and the frontmatter text between the fences.
+/// `body == 0` means the source has no frontmatter.
+pub struct FrontSplit {
+    inner: str = "",
+    body: u64 = 0,
+}
+
+/// A leading `---` line, then lines up to the next `---` line (trailing spaces and tabs allowed).
+pub fn split_frontmatter(src: str) -> FrontSplit {
+    let open = line_end(src, 0)
+    if trim_cr(src[0..open.0].clone()) != "---" || open.1 == open.0 { return FrontSplit {} }
+    let at = open.1
+    let start = at
+    while at < src.len() {
+        let (end, next) = line_end(src, at)
+        let line = trim_cr(src[at..end].clone())
+        if is_fence_close(line) {
+            let inner_end = if at > start { at - 1 } else { start }
+            let inner = trim_cr(src[start..inner_end].clone())
+            return FrontSplit { inner, body: next }
+        }
+        if next == end { break }
+        at = next
+    }
+    FrontSplit {}
+}
+
+/// viewmd's line rules: `key: value` rows, `key:` rows that own the indented or `- ` lines
+/// after them, and one keyless row for anything else.
+pub fn parse_frontmatter(inner: str) -> Vec<FrontRow> {
+    let rows: Vec<FrontRow> = []
+    if inner.trim().is_empty() { return rows }
+    let lines: Vec<str> = []
+    for l in inner.split("\n") { lines.push(trim_cr(l)) }
+    let stray: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.trim().is_empty() {
+            i += 1
+            continue
+        }
+        let k = key_len(line)
+        if k > 0 && line[k + 1..line.len()].trim().is_empty() {
+            let children: Vec<str> = []
+            i += 1
+            while i < lines.len() {
+                let child = lines[i].clone()
+                if child.trim().is_empty() {
+                    i += 1
+                    continue
+                }
+                if !is_child(child) { break }
+                children.push(child)
+                i += 1
+            }
+            rows.push(FrontRow { key: line[0..k].clone(), lines: strip_common_indent(children) })
+            continue
+        }
+        if k > 0 && k + 1 < line.len() && is_blank_byte(line.byte(k + 1)) && !line[k + 1..line.len()].trim().is_empty() {
+            rows.push(FrontRow { key: line[0..k].clone(), lines: [line[k + 1..line.len()].trim().clone()] })
+            i += 1
+            continue
+        }
+        stray.push(line)
+        i += 1
+    }
+    if !stray.is_empty() { rows.push(FrontRow { key: "", lines: strip_common_indent(stray) }) }
+    rows
+}
+
+/// Breaks at the last space within `width` characters, else hard at `width`.
+pub fn wrap_plain(value: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if width == 0 { return [value.clone()] }
+    let rest = value.clone()
+    while char_count(rest) > width {
+        let limit = byte_at_char(rest, width)
+        let cut = limit
+        let found = false
+        let k = std.num.min(limit, rest.len() - 1)
+        while k > 0 {
+            if rest.byte(k) == ' ' {
+                cut = k
+                found = true
+                break
+            }
+            k -= 1
+        }
+        if !found { cut = limit }
+        out.push(rest[0..cut].trim_end().clone())
+        rest = rest[cut..rest.len()].trim_start().clone()
+    }
+    if !rest.is_empty() || out.is_empty() { out.push(rest) }
+    out
+}
+
+/// Length of a leading `[A-Za-z_][\w-]*` key followed by `:`, else 0.
+priv fn key_len(line: str) -> u64 {
+    if line.is_empty() { return 0 }
+    let c0 = line.byte(0)
+    if !(is_alpha(c0) || c0 == '_') { return 0 }
+    let k: u64 = 1
+    while k < line.len() && (is_alpha(line.byte(k)) || is_digit(line.byte(k)) || line.byte(k) == '_' || line.byte(k) == '-') { k += 1 }
+    if k < line.len() && line.byte(k) == ':' { k } else { 0 }
+}
+
+priv fn is_child(line: str) -> bool {
+    if line.is_empty() { return false }
+    let c = line.byte(0)
+    if c == ' ' || c == '\t' { return true }
+    c == '-' && line.len() > 1 && is_blank_byte(line.byte(1))
+}
+
+priv fn strip_common_indent(lines: Vec<str>) -> Vec<str> {
+    let min = std.u64.MAX
+    for l in lines {
+        if l.trim().is_empty() { continue }
+        let lead = l.len() - l.trim_start().len()
+        if lead < min { min = lead }
+    }
+    if min == std.u64.MAX || min == 0 { return lines.clone() }
+    let out: Vec<str> = []
+    for l in lines { out.push(if l.len() >= min { l[min..l.len()].clone() } else { "" }) }
+    out
+}
+
+priv fn is_fence_close(line: str) -> bool {
+    if !line.starts_with("---") { return false }
+    for k in 3..line.len() { if line.byte(k) != ' ' && line.byte(k) != '\t' { return false } }
+    true
+}
+
+/// End of the line at `at` (before `\n`) and the start of the next line.
+priv fn line_end(src: str, at: u64) -> (u64, u64) {
+    let k = at
+    while k < src.len() && src.byte(k) != '\n' { k += 1 }
+    if k < src.len() { (k, k + 1) } else { (k, k) }
+}
+
+priv fn trim_cr(s: str) -> str {
+    if s.ends_with("\r") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    let k: u64 = 0
+    while k < s.len() {
+        k += char_len(s.byte(k))
+        n += 1
+    }
+    n
+}
+
+/// Byte offset of character `n` (or the end).
+priv fn byte_at_char(s: str, n: u64) -> u64 {
+    let k: u64 = 0
+    let i: u64 = 0
+    while k < s.len() && i < n {
+        k += char_len(s.byte(k))
+        i += 1
+    }
+    k
+}
+
+priv fn is_blank_byte(c: u8) -> bool { c == ' ' || c == '\t' }
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }

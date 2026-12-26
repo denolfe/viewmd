@@ -1,0 +1,149 @@
+namespace bviewmd
+
+/// Text attributes and colors for one run. Colors are 24-bit RGB or `NO_INK`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Pen {
+    fg: u32 = NO_INK,
+    bg: u32 = NO_INK,
+    bold: bool = false,
+    dim: bool = false,
+    italic: bool = false,
+    underline: bool = false,
+    strike: bool = false,
+    /// 1-based index into `Doc.hrefs` for a clickable link; 0 for none.
+    link: u32 = 0,
+}
+
+/// A stretch of text in one `Pen`.
+pub struct Run {
+    text: str,
+    pen: Pen,
+}
+
+/// Laid-out document: rows of styled runs. Row `i` owns `runs[line_starts[i]..line_starts[i + 1]]`.
+/// `heading_rows[k]` is the first row of the `k`th heading, in `outline` order.
+pub struct Doc {
+    runs: Vec<Run>,
+    line_starts: Vec<u64>,
+    heading_rows: Vec<u64> = [],
+    /// Searchable text of each block, in document order (viewmd's Projection).
+    blocks: Vec<Block> = [],
+    /// Targets of clickable links (paragraphs and table cells); `Pen.link` indexes them from 1.
+    hrefs: Vec<str> = [],
+    /// viewmd counts a bottom margin after the last block in its scroll height.
+    end_margin: bool = false,
+    /// A frontmatter table leads the document. viewmd tracks it as the first heading.
+    front: bool = false,
+    /// Holds a drawn diagram, whose size depends on the breakout width.
+    diagrams: bool = false,
+    /// Only the first rows are laid out (`layout` with `rows`); a full layout must follow.
+    partial: bool = false,
+    /// While `partial`: the estimated row count of the full layout.
+    est_rows: u64 = 0,
+}
+
+/// Rows the scroll math uses: the real count, or the estimate while only the head is laid out.
+pub fn Doc.scroll_rows(d: Doc) -> u64 {
+    if d.partial { std.num.max(d.est_rows, d.line_count()) } else { d.line_count() }
+}
+
+/// One block's text as search sees it, before wrapping, and where each row shows it.
+/// The first `skip` bytes are decoration that no match may touch.
+pub struct Block {
+    text: str,
+    skip: u64 = 0,
+    spans: Vec<Span> = [],
+    /// Layout cursor: bytes of `text` already placed on rows.
+    pos: u64 = 0,
+    /// Bytes of a list marker at the start of `text`; OpenTUI draws it as a text of its own.
+    lead: u64 = 0,
+    /// Columns `[x0, x1)` of a table cell's box; `x1 == 0` for prose, which spans to the right edge.
+    x0: u64 = 0,
+    x1: u64 = 0,
+    /// Table rules and pipes: texts a drag selects but search skips.
+    deco: bool = false,
+}
+
+/// Row `row` shows bytes `[start, end)` of its block's text from column `col`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Span {
+    row: u64,
+    col: u64,
+    start: u64,
+    end: u64,
+}
+
+pub fn Doc.line_count(d: Doc) -> u64 {
+    d.line_starts.len() - 1
+}
+
+/// Runs of row `i` as an index range into `d.runs`.
+pub fn Doc.line_range(d: Doc, i: u64) -> (u64, u64) {
+    (d.line_starts[i], d.line_starts[i + 1])
+}
+
+/// Plain text of row `i`.
+pub fn Doc.line_text(d: Doc, i: u64) -> str {
+    let (from, to) = d.line_range(i)
+    let s = ""
+    for r in from..to { s.push(d.runs[r].text) }
+    s
+}
+
+/// Serializes the first `max_rows` rows as SGR-styled text, one `\n` per row. Trailing spaces and
+/// trailing blank rows are dropped, as viewmd's render mode does.
+pub fn Doc.to_ansi(d: Doc, max_rows: u64 = 18446744073709551615u64) -> str {
+    let n = d.line_count()
+    while n > 0 && d.line_text(n - 1).trim().is_empty() { n -= 1 }
+    n = std.num.min(n, max_rows)
+    let out = std.bytes.Bytes.with_capacity(d.runs.len() * 24)
+    for i in 0..n {
+        let (from, to) = d.line_range(i)
+        // Trailing space runs (padding) are not printed.
+        let end = to
+        while end > from && d.runs[end - 1].text.trim_end().is_empty() { end -= 1 }
+        let cur = Pen {}
+        for r in from..end {
+            let run = d.runs[r]
+            if run.pen != cur {
+                push_sgr(mut out, run.pen)
+                cur = run.pen
+            }
+            if r == end - 1 { out.push_str(run.text.trim_end()) } else { out.push_str(run.text) }
+        }
+        if cur != (Pen {}) { out.push_str("\x1b[0m") }
+        out.push_byte('\n')
+    }
+    (move out).into_str() ?? ""
+}
+
+priv fn push_sgr(mut out: std.bytes.Bytes, p: Pen) {
+    out.push_str("\x1b[0")
+    if p.bold { out.push_str(";1") }
+    if p.dim { out.push_str(";2") }
+    if p.italic { out.push_str(";3") }
+    if p.underline { out.push_str(";4") }
+    if p.strike { out.push_str(";9") }
+    if p.fg != NO_INK { push_rgb(mut out, 38, p.fg) }
+    if p.bg != NO_INK { push_rgb(mut out, 48, p.bg) }
+    out.push_byte('m')
+}
+
+priv fn push_rgb(mut out: std.bytes.Bytes, lead: u64, rgb: u32) {
+    let c = rgb.to_u64()
+    out.push_byte(';')
+    push_dec(mut out, lead)
+    out.push_str(";2;")
+    push_dec(mut out, (c >> 16) & 0xff)
+    out.push_byte(';')
+    push_dec(mut out, (c >> 8) & 0xff)
+    out.push_byte(';')
+    push_dec(mut out, c & 0xff)
+}
+
+/// Writes `v` (0 to 255) in decimal, digit by digit.
+priv fn push_dec(mut out: std.bytes.Bytes, v: u64) {
+    if v >= 100 { out.push_byte((48u64 + v / 100).to_u8()) }
+    if v >= 10 { out.push_byte((48u64 + v / 10 % 10).to_u8()) }
+    out.push_byte((48u64 + v % 10).to_u8())
+}

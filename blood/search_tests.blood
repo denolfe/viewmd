@@ -1,0 +1,51 @@
+namespace bviewmd
+
+priv fn match_rows(ms: Vec<Match>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for m in ms { out.push(m.row) }
+    out
+}
+
+test "matches are case-insensitive and do not overlap" {
+    let d = layout("aaaa Foo foo", 40)
+    assert find_matches(d, "aa").len() == 2
+    assert find_matches(d, "FOO").len() == 2
+    assert find_matches(d, "").is_empty()
+}
+
+test "search sees heading prefixes and list markers but not the details marker" {
+    assert find_matches(layout("## Title", 40), "## t").len() == 1
+    assert match_rows(find_matches(layout("- item\n- other", 40), "- o")) == [1]
+    let details = layout("<details>\n<summary>Sum</summary>\n\nbody\n</details>", 40)
+    assert find_matches(details, "▾").is_empty()
+    assert find_matches(details, "sum").len() == 1
+}
+
+test "marks give the columns a match covers on its row" {
+    let d = layout("one two", 40)
+    let ms = find_matches(d, "two")
+    assert match_marks(d, ms, 0) == [Mark { row: 0, c0: 6, c1: 9, current: true }]
+}
+
+test "the first match at or below the viewport top is seeded, else the first" {
+    let d = layout("a\n\nb\n\na\n\nc\n\na", 40)
+    let ms = find_matches(d, "a")
+    assert match_rows(ms) == [0, 4, 8]
+    assert seed_index(ms, 3) == 1
+    assert seed_index(ms, 9) == 0
+    assert seed_index([], 0) == NO_MATCH
+}
+
+test "ticks share a track row and keep the current match" {
+    let d = layout("x\nx\n\ny\n\ny\n\ny\n\nx", 40)
+    let ms = find_matches(d, "x")
+    // Rows 0, 1 and 9 of 20 on a 4-row track.
+    assert track_ticks(ms, 2, 20, 4) == [(0, 2, false), (2, 1, true)]
+}
+
+test "a pill split across table rows still maps its matches" {
+    let d = layout("| a |\n|---|\n| `abcdefghijklmnopqrstuvwxyz0123456789` |", 22)
+    let ms = find_matches(d, "xyz")
+    assert ms.len() == 1
+    assert !match_marks(d, ms, 0).is_empty()
+}

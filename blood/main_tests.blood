@@ -1,0 +1,37 @@
+namespace bviewmd
+
+test "parses render, help, version and max-lines flags" {
+    let a = parse_args(["-r", "--max-lines", "40", "README.md"])
+    assert a.render && a.max_lines == 40 && a.path == "README.md"
+    assert parse_args(["--max-lines=5"]).max_lines == 5
+    assert parse_args(["-h"]).help
+    assert parse_args(["--version"]).version
+    assert parse_args(["-", "f.md"]).path == "f.md"
+}
+
+test "rejects unknown options and bad max-lines values" {
+    assert parse_args(["--nope"]).error == "unknown option '--nope' (run bviewmd --help)"
+    assert parse_args(["--max-lines", "0"]).error == "--max-lines requires a positive integer"
+    assert parse_args(["--max-lines", "-3"]).error == "--max-lines requires a positive integer"
+    assert parse_args(["--max-lines"]).error == "--max-lines requires a positive integer"
+}
+
+test "max-lines: the flag, then FZF_PREVIEW_LINES, then the config" {
+    assert resolve_max_lines(10, "30") == 10
+    assert resolve_max_lines(0, "30") == 30
+    assert resolve_max_lines(0, "x") == 0
+    assert resolve_max_lines(0, "30", 7) == 30
+    assert resolve_max_lines(0, "", 7) == 7
+}
+
+test "file labels are parent/name of the resolved path" {
+    assert file_label("README.md", "/home/u/viewmd") == "viewmd/README.md"
+    assert file_label("../b/c.md", "/x/a") == "b/c.md"
+    assert file_label("/c.md", "/x") == "c.md"
+    assert file_label("", "/x") == ""
+    assert file_label("x/a/../c.md", "") == "x/c.md"
+    let win = std.path.PathFlavor.Windows
+    assert file_label("a.md", "C:\\u\\docs", win) == "docs/a.md"
+    assert file_label("D:\\x\\a.md", "C:\\u", win) == "x/a.md"
+    assert file_label("C:\\a.md", "C:\\u", win) == "a.md"
+}

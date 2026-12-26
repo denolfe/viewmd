@@ -1,0 +1,357 @@
+namespace bviewmd
+
+// Ported from beautiful-mermaid (MIT); see README.md in this folder.
+
+priv struct SeqMsg {
+    from: u64,
+    to: u64,
+    label: Vec<u32>,
+    dashed: bool,
+    filled: bool,
+}
+
+/// A `loop`, `alt` or other block over messages `[first, last]`; `dividers` are its `else` and
+/// `and` lines, each before a message.
+priv struct SeqBlock {
+    title: str,
+    first: u64,
+    last: u64 = 0,
+    dividers: Vec<SeqDivider> = [],
+}
+
+priv struct SeqDivider {
+    before: u64,
+    label: str,
+}
+
+@derive(Copy, std.Eq)
+priv enum NoteSide { Left, Right, Over }
+
+/// A note drawn after `after` messages.
+priv struct SeqNote {
+    actors: Vec<u64>,
+    lines: Vec<Vec<u32>>,
+    side: NoteSide,
+    after: u64,
+}
+
+priv struct Sequence {
+    ids: Map<str, u64>,
+    actors: Vec<Vec<u32>> = [],
+    msgs: Vec<SeqMsg> = [],
+    blocks: Vec<SeqBlock> = [],
+    notes: Vec<SeqNote> = [],
+    open: Vec<SeqBlock> = [],
+}
+
+priv const SEQ_BLOCKS: str = "loop alt opt par critical break rect"
+
+priv fn parse_sequence(lines: Vec<str>) -> Sequence {
+    let q = Sequence { ids: Map.new<str, u64>() }
+    for i in 1..lines.len() { seq_line(mut q, lines[i]) }
+    q
+}
+
+priv fn seq_line(mut q: Sequence, line: str) {
+    for word in ["participant", "actor"] {
+        let at = after_keyword(line, word, false)
+        if at > 0 && seq_actor(mut q, line[at..line.len()]) { return }
+    }
+    let note = after_keyword(line, "note", true)
+    if note > 0 && seq_note(mut q, line[note..line.len()]) { return }
+    let word = line[0..word_end(line, 0)].clone()
+    // A message may start with an actor named like a keyword: `loop->>A: x`.
+    let rest_at = past_space(line, word.len())
+    if word.len() == line.len() || rest_at > word.len() {
+        let rest = line[rest_at..line.len()].clone()
+        if word_is(word, 0, word.len(), SEQ_BLOCKS) {
+            q.open.push(SeqBlock { title: if rest.is_empty() { word } else { "$word [$rest]" }, first: q.msgs.len() })
+            return
+        }
+        let n = q.open.len()
+        if n > 0 && (word == "else" || word == "and") {
+            q.open[n - 1].dividers.push(SeqDivider { before: q.msgs.len(), label: rest })
+            return
+        }
+        if n > 0 && word == "end" && rest.is_empty() {
+            let b = q.open.pop() ?? SeqBlock { title: "", first: 0 }
+            b.last = std.num.max(b.first, if q.msgs.is_empty() { 0 } else { q.msgs.len() - 1 })
+            q.blocks.push(move b)
+            return
+        }
+    }
+    seq_message(mut q, line)
+}
+
+/// `id` or `id as Label`; false when it is neither.
+priv fn seq_actor(mut q: Sequence, rest: str) -> bool {
+    let e = token_end(rest, 0)
+    let label = rest[0..e].clone()
+    if e < rest.len() {
+        let as_at = past_space(rest, e)
+        let at = after_keyword(rest[as_at..rest.len()], "as", false)
+        if at == 0 { return false }
+        label = rest[as_at + at..rest.len()].clone()
+    }
+    let _ = q.actor(rest[0..e].clone(), label)
+    true
+}
+
+priv fn Sequence.actor(mut q: Sequence, id: str, label: str) -> u64 {
+    let k = q.ids.lookup(id) ?? NO_GROUP
+    if k != NO_GROUP { return k }
+    q.ids.insert(id.clone(), q.actors.len())
+    q.actors.push(cells_of(label))
+    q.actors.len() - 1
+}
+
+/// `left of A: text`, `right of A: text` or `over A,B: text`; false when it is none of them.
+priv fn seq_note(mut q: Sequence, rest: str) -> bool {
+    let (side, at) = seq_note_side(rest)
+    if at == 0 { return false }
+    let colon = find_at(rest, at, ":")
+    if colon >= rest.len() || colon == at || colon + 1 == rest.len() { return false }
+    let actors: Vec<u64> = []
+    for id in rest[at..colon].clone().split(",") { actors.push(q.actor(id.trim().clone(), id.trim().clone())) }
+    let lines = [cells_of(l) for l in rest[colon + 1..rest.len()].trim().split("\\n")]
+    q.notes.push(SeqNote { actors, lines, side, after: q.msgs.len() })
+    true
+}
+
+priv fn seq_note_side(rest: str) -> (NoteSide, u64) {
+    let at = after_keyword(rest, "left of", true)
+    if at > 0 { return (.Left, at) }
+    at = after_keyword(rest, "right of", true)
+    if at > 0 { return (.Right, at) }
+    (.Over, after_keyword(rest, "over", true))
+}
+
+/// `A->>B: text`. The arrow is the first one that leaves a target and a text after it.
+priv fn seq_message(mut q: Sequence, line: str) {
+    let i: u64 = 1
+    while i < line.len() && !is_space_char(line.byte(i - 1)) {
+        let at = past_space(line, i)
+        for arrow in ["-->>", "-->", "->>", "->", "--)", "--x", "-)", "-x"] {
+            if !starts_at(line, at, arrow) { continue }
+            let to = past_space(line, at + arrow.len())
+            if byte_at(line, to) == '+' || byte_at(line, to) == '-' { to += 1 }
+            let end = to + 1
+            while end < line.len() && line.byte(end) != ':' && !is_space_char(line.byte(end)) { end += 1 }
+            let colon = past_space(line, end)
+            if byte_at(line, colon) != ':' || colon + 1 >= line.len() { continue }
+            let f = q.actor(line[0..i].clone(), line[0..i].clone())
+            let t = q.actor(line[to..end].clone(), line[to..end].clone())
+            q.msgs.push(SeqMsg {
+                from: f,
+                to: t,
+                label: cells_of(line[colon + 1..line.len()].trim()),
+                dashed: arrow.starts_with("--"),
+                filled: arrow.ends_with(">>") || arrow.ends_with("x"),
+            })
+            return
+        }
+        i += 1
+    }
+}
+
+/// End of the run of non-blank bytes at `at`.
+priv fn token_end(s: str, at: u64) -> u64 {
+    let e = at
+    while e < s.len() && !is_space_char(s.byte(e)) { e += 1 }
+    e
+}
+
+/// The first byte at or after `at` that is not whitespace. It skips every byte `token_end` stops
+/// at, so a loop over both always advances.
+priv fn past_space(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && is_space_char(s.byte(i)) { i += 1 }
+    i
+}
+
+// ---- Drawing
+
+priv const ACTOR_H: i64 = 3
+priv const TIP_RIGHT: u32 = 0x25b6u32
+priv const TIP_RIGHT_OPEN: u32 = 0x25b7u32
+priv const TIP_LEFT: u32 = 0x25c0u32
+priv const TIP_LEFT_OPEN: u32 = 0x25c1u32
+/// Columns a message to its own actor reaches out.
+priv const LOOP_W: i64 = 4
+
+@derive(Copy)
+priv struct NoteBox {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+}
+
+/// Rows of everything on the time axis, `UNSET` for a block no message reaches.
+priv struct SeqRows {
+    msgs: Vec<i64> = [],
+    tops: Vec<i64>,
+    ends: Vec<i64>,
+    dividers: Vec<Vec<i64>> = [],
+    notes: Vec<NoteBox> = [],
+    note_ids: Vec<u64> = [],
+    foot: i64 = ACTOR_H,
+}
+
+/// Draws a sequence diagram as beautiful-mermaid does. `None` when it has no actors.
+pub fn draw_sequence(lines: Vec<str>) -> Option<Canvas> {
+    let q = parse_sequence(lines)
+    let n = q.actors.len()
+    if n == 0 { return .None }
+    let life = seq_columns(q)
+    let rows = seq_rows(q, life)
+
+    let w = life[n - 1] + half_box(q.actors[n - 1]) + 2
+    for m in q.msgs { if m.from == m.to { w = std.num.max(w, life[m.from] + LOOP_W + m.label.len().to_i64() + 5) } }
+    for nb in rows.notes { w = std.num.max(w, nb.x + nb.w + 1) }
+    let c = Canvas.new(w + 1, rows.foot + ACTOR_H)
+    for i in 0..n {
+        c.vline(life[i], ACTOR_H, rows.foot + 1, LINE_V)
+        seq_actor_box(mut c, life[i], 0, q.actors[i])
+        seq_actor_box(mut c, life[i], rows.foot, q.actors[i])
+        c.set(life[i], ACTOR_H - 1, TEE_D)
+        c.set(life[i], rows.foot, TEE_U)
+    }
+    for k in 0..q.msgs.len() { seq_arrow(mut c, q.msgs[k], life, rows.msgs[k], w) }
+    for k in 0..q.blocks.len() { seq_block(mut c, q, k, life, rows, w) }
+    for k in 0..rows.notes.len() {
+        let nb = rows.notes[k]
+        c.frame(nb.x, nb.y, nb.w, nb.h)
+        let text = q.notes[rows.note_ids[k]].lines
+        for l in 0..text.len() { c.put(nb.x + 2, nb.y + 1 + l.to_i64(), text[l], 0, c.w) }
+    }
+    if c.bad { .None } else { .Some(c) }
+}
+
+/// Columns from an actor's box edge to its lifeline.
+priv fn half_box(label: Vec<u32>) -> i64 { (label.len().to_i64() + 5) / 2 }
+
+/// The lifeline column of each actor, far enough apart for the boxes and the message texts.
+priv fn seq_columns(q: Sequence) -> Vec<i64> {
+    let n = q.actors.len()
+    let need: Vec<i64> = [0i64 for _ in 0..n]
+    for m in q.msgs {
+        if m.from == m.to { continue }
+        let (lo, hi) = (std.num.min(m.from, m.to), std.num.max(m.from, m.to))
+        let share = (m.label.len() + 4 + (hi - lo) - 1) / (hi - lo)
+        for g in lo..hi { need[g] = std.num.max(need[g], share.to_i64()) }
+    }
+    let out: Vec<i64> = [half_box(q.actors[0])]
+    for i in 1..n {
+        let boxes = half_box(q.actors[i - 1]) + half_box(q.actors[i]) + 2
+        out.push(out[i - 1] + std.num.max(std.num.max(boxes, need[i - 1] + 2), 10))
+    }
+    out
+}
+
+priv fn seq_rows(q: Sequence, life: Vec<i64>) -> SeqRows {
+    let nb = q.blocks.len()
+    let r = SeqRows { tops: [UNSET for _ in 0..nb], ends: [UNSET for _ in 0..nb] }
+    for b in q.blocks { r.dividers.push([UNSET for _ in 0..b.dividers.len()]) }
+    let y = ACTOR_H
+    for m in 0..q.msgs.len() {
+        for b in 0..nb {
+            if q.blocks[b].first == m {
+                y += 2
+                r.tops[b] = y - 1
+            }
+        }
+        for b in 0..nb {
+            for d in 0..q.blocks[b].dividers.len() {
+                if q.blocks[b].dividers[d].before == m {
+                    r.dividers[b][d] = y + 1
+                    y += 2
+                }
+            }
+        }
+        r.msgs.push(y + 1)
+        y += if q.msgs[m].from == q.msgs[m].to { 4 } else { 3 }
+        for k in 0..q.notes.len() {
+            if q.notes[k].after != m + 1 { continue }
+            let box = seq_note_box(q.notes[k], life, y + 1)
+            y += 1 + box.h
+            r.notes.push(box)
+            r.note_ids.push(k)
+        }
+        for b in 0..nb {
+            if q.blocks[b].last == m {
+                r.ends[b] = y + 1
+                y += 2
+            }
+        }
+    }
+    r.foot = y + 1
+    r
+}
+
+priv fn seq_note_box(note: SeqNote, life: Vec<i64>, y: i64) -> NoteBox {
+    let w: i64 = 4
+    for l in note.lines { w = std.num.max(w, l.len().to_i64() + 4) }
+    let a = life[note.actors[0]]
+    let x = match note.side {
+        .Left => a - w - 1,
+        .Right => a + 2,
+        .Over => (if note.actors.len() > 1 { (a + life[note.actors[1]]) / 2 } else { a }) - w / 2,
+    }
+    NoteBox { x: std.num.max(x, 0), y, w, h: note.lines.len().to_i64() + 2 }
+}
+
+priv fn seq_actor_box(mut c: Canvas, mid: i64, y: i64, label: Vec<u32>) {
+    let w = label.len().to_i64() + 4
+    let x = mid - w / 2
+    c.frame(x, y, w, ACTOR_H)
+    c.put(x + 2, y + 1, label, 0, c.w)
+}
+
+/// A message: its text above the arrow, or beside it when an actor writes to itself.
+priv fn seq_arrow(mut c: Canvas, m: SeqMsg, life: Vec<i64>, y: i64, w: i64) {
+    let (a, b) = (life[m.from], life[m.to])
+    let line = if m.dashed { DASH_H } else { LINE_H }
+    if m.from == m.to {
+        c.set(a, y, TEE_R)
+        c.hline(a + 1, a + LOOP_W, y, line)
+        c.set(a + LOOP_W, y, CORNER_TR)
+        c.set(a + LOOP_W, y + 1, LINE_V)
+        c.put(a + LOOP_W + 2, y + 1, m.label, 0, w)
+        c.set(a, y + 2, if m.filled { TIP_LEFT } else { TIP_LEFT_OPEN })
+        c.hline(a + 1, a + LOOP_W, y + 2, line)
+        c.set(a + LOOP_W, y + 2, CORNER_BR)
+        return
+    }
+    c.put((a + b) / 2 - m.label.len().to_i64() / 2, y, m.label, 0, w)
+    if a < b {
+        c.hline(a + 1, b, y + 1, line)
+        c.set(b, y + 1, if m.filled { TIP_RIGHT } else { TIP_RIGHT_OPEN })
+    } else {
+        c.hline(b + 1, a, y + 1, line)
+        c.set(b, y + 1, if m.filled { TIP_LEFT } else { TIP_LEFT_OPEN })
+    }
+}
+
+/// A block's frame around the lifelines its messages touch, titled on its top edge.
+priv fn seq_block(mut c: Canvas, q: Sequence, k: u64, life: Vec<i64>, rows: SeqRows, w: i64) {
+    let b = q.blocks[k]
+    let (top, end) = (rows.tops[k], rows.ends[k])
+    if top == UNSET || end == UNSET { return }
+    let (lo, hi) = (w, 0i64)
+    for i in b.first..std.num.min(b.last + 1, q.msgs.len()) {
+        lo = std.num.min(lo, std.num.min(life[q.msgs[i].from], life[q.msgs[i].to]))
+        hi = std.num.max(hi, std.num.max(life[q.msgs[i].from], life[q.msgs[i].to]))
+    }
+    let (x0, x1) = (std.num.max(0i64, lo - 4), std.num.min(w - 1, hi + 4))
+    c.frame(x0, top, x1 - x0 + 1, end - top + 1)
+    c.put(x0 + 1, top, cells_of(b.title), 0, x1)
+    for d in 0..b.dividers.len() {
+        let y = rows.dividers[k][d]
+        if y == UNSET { continue }
+        c.set(x0, y, TEE_R)
+        c.hline(x0 + 1, x1, y, DASH_H)
+        c.set(x1, y, TEE_L)
+        if !b.dividers[d].label.is_empty() { c.put(x0 + 1, y, cells_of("[${b.dividers[d].label}]"), 0, x1) }
+    }
+}

@@ -1,0 +1,81 @@
+namespace bviewmd
+
+priv fn vk(code: u32) -> Act { map_key(code, 0, .Viewer, false) }
+priv fn sk(code: u32) -> Act { map_key(code, 0, .Sidebar, false) }
+
+test "viewer keys match the help panel" {
+    assert vk('?') == .ToggleHelp
+    assert vk('e') == .OpenEditor
+    assert vk('m') == .ToggleMouse
+    assert vk(terminal.KEY_BACKSPACE) == .Back
+    assert vk('q') == .Quit
+    assert vk('j') == .Line { down: true }
+    assert vk('k') == .Line { down: false }
+    assert vk('d') == .Half { down: true }
+    assert vk('u') == .Half { down: false }
+    assert vk(' ') == .Page { down: true }
+    assert vk('b') == .Page { down: false }
+    assert vk('g') == .Top
+    assert vk('G') == .Bottom
+    assert map_key('g', terminal.MOD_SHIFT, .Viewer, false) == .Bottom
+    assert vk('n') == .NextHeading
+    assert vk('N') == .PrevHeading
+    assert map_key('n', terminal.MOD_SHIFT, .Viewer, false) == .PrevHeading
+    assert vk(terminal.KEY_TAB) == .FocusSidebar
+    assert vk('t') == .ToggleToc
+    assert vk(terminal.KEY_ESCAPE) == .ClearSearch
+    assert vk('/') == .StartSearch
+    assert map_key('n', 0, .Viewer, false, true) == .NextMatch
+    assert map_key('N', 0, .Viewer, false, true) == .PrevMatch
+}
+
+test "sidebar keys move the cursor, toggle, and jump" {
+    assert sk('j') == .TocDown
+    assert sk(terminal.KEY_UP) == .TocUp
+    assert sk(' ') == .TocToggle
+    assert sk(terminal.KEY_ENTER) == .TocSelect
+    assert sk(terminal.KEY_TAB) == .FocusViewer
+    assert sk(terminal.KEY_ESCAPE) == .FocusViewer
+    assert sk('t') == .ToggleToc
+    assert sk('q') == .Quit
+}
+
+test "the help panel swallows everything but its close keys and quit" {
+    assert map_key('j', 0, .Viewer, true) == .Noop
+    assert map_key('?', 0, .Sidebar, true) == .ToggleHelp
+    assert map_key(terminal.KEY_ESCAPE, 0, .Viewer, true) == .ToggleHelp
+    assert map_key('q', 0, .Viewer, true) == .Quit
+    assert map_key('c', terminal.MOD_CTRL, .Viewer, true) == .Quit
+}
+
+test "every hint group has hints" {
+    let all = hints()
+    for g in HINT_GROUPS {
+        let n: u64 = 0
+        for h in all { if h.group == g { n += 1 } }
+        assert n > 0
+    }
+}
+
+test "the editor command takes a file template or appends the file" {
+    assert editor_argv("code -w", "a.md") == ["code", "-w", "a.md"]
+    assert editor_argv("hx {file}:{line}", "a.md") == ["hx", "a.md:"]
+    assert editor_argv("hx {file}:{line}", "a.md", 7) == ["hx", "a.md:7"]
+    assert editor_argv("ed {line}", "a.md", 7) == ["ed", "7", "a.md"]
+    assert editor_argv("  ", "a.md", 7) == ["vi", "a.md"]
+    assert editor_argv("'my editor' --flag \"a b\"", "a.md") == ["my editor", "--flag", "a b", "a.md"]
+}
+
+test "the editor gets the line in its own syntax" {
+    assert editor_argv("nvim", "a.md", 12) == ["nvim", "+12", "a.md"]
+    assert editor_argv("/usr/bin/Code.exe -w", "a.md", 3) == ["/usr/bin/Code.exe", "-w", "-g", "a.md:3"]
+    assert editor_argv("subl", "a.md", 3) == ["subl", "a.md:3"]
+    assert editor_argv("idea", "a.md", 3) == ["idea", "--line", "3", "a.md"]
+    assert editor_argv("mate", "a.md", 3) == ["mate", "-l", "3", "a.md"]
+}
+
+test "headings know their source line, frontmatter and containers counted" {
+    let toc = outline("---\ntitle: x\n---\n# A\n\ntext\n\n> ## Quoted\n\n- item\n\n  ### In list\n\nSetext\n------\n")
+    assert toc.len() == 4
+    assert toc[0].line == 4 && toc[1].line == 8 && toc[2].line == 12 && toc[3].line == 14
+}

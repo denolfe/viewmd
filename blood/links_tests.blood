@@ -1,0 +1,57 @@
+namespace bviewmd
+
+test "anchors are decoded and slugged to match heading ids" {
+    assert classify_href("#Installation", "/docs", true) == .Anchor { id: "installation" }
+    assert classify_href("#my-section", "/docs", true) == .Anchor { id: "my-section" }
+    assert classify_href("#secci%C3%B3n", "/docs", false) == .Anchor { id: "seccin" }
+    assert classify_href("#", "/docs", true) == .Anchor { id: "" }
+}
+
+test "relative markdown links resolve against the document's directory" {
+    let posix = std.path.PathFlavor.Posix
+    assert classify_href("./api.md", "/docs/sub", true, posix) == .File { path: "/docs/sub/api.md", anchor: "" }
+    assert classify_href("../guide.md#Setup", "/docs/sub", true, posix) == .File { path: "/docs/guide.md", anchor: "setup" }
+    assert classify_href("./x.MARKDOWN", "/docs", true, posix) == .File { path: "/docs/x.MARKDOWN", anchor: "" }
+    assert classify_href("./My%20Doc.md", "/docs", true, posix) == .File { path: "/docs/My Doc.md", anchor: "" }
+    assert classify_href("./bad%zz.md", "/docs", true, posix) == .File { path: "/docs/bad%zz.md", anchor: "" }
+}
+
+test "external, non-markdown, absolute and piped-input links are not followed" {
+    for href in ["https://example.com", "http://x", "mailto:a@b.com", "//cdn/x.md", "./image.png", "/abs/path.md", "%2Fetc%2Fpasswd.md"] {
+        assert classify_href(href, "/docs", true) == .Ignore
+    }
+    assert classify_href("./a.md", "", false) == .Ignore
+}
+
+test "heading ids slug the source text and number repeats" {
+    assert slugify("  Hello, World!  ") == "hello-world"
+    assert slugify("Use `foo` -- now") == "use-foo----now"
+    let toc = outline("# A\n\n## Setup\n\n## Setup\n\n## !!!\n\n## Setup")
+    assert heading_ids(toc) == ["a", "setup", "setup-2", "section", "setup-3"]
+    let taken = outline("# A\n\n# A-2\n\n# A\n\n# A\n\n# A-2")
+    assert heading_ids(taken) == ["a", "a-2", "a-3", "a-4", "a-2-2"]
+}
+
+test "a document's directory resolves its links" {
+    assert dir_of("/docs/a.md") == "/docs"
+    assert dir_of("/a.md") == "/"
+}
+
+test "windows paths resolve links with either separator" {
+    let win = std.path.PathFlavor.Windows
+    assert dir_of("C:\\docs\\a.md", win) == "C:\\docs"
+    assert dir_of("C:\\a.md", win) == "C:\\"
+    assert classify_href("sub/b.md#top", "C:\\docs", true, win) == .File { path: "C:\\docs\\sub\\b.md", anchor: "top" }
+    assert classify_href("../b.md", "C:\\docs", true, win) == .File { path: "C:\\b.md", anchor: "" }
+    assert classify_href("C:\\b.md", "C:\\docs", true, win) == .Ignore
+    assert resolve_path("C:\\docs", "D:\\a.md", win) == "D:\\a.md"
+    assert resolve_path("C:\\docs", "a.md", win) == "C:\\docs\\a.md"
+}
+
+test "the trail folds its middle into an ellipsis when it is too wide" {
+    let t = document_trail(["a.md", "b.md"], 80)
+    assert t == [Crumb { label: "a.md", kind: .Back, index: 0 }, Crumb { label: "b.md", kind: .Current, index: 1 }]
+    let long = document_trail(["one.md", "two.md", "three.md", "four.md"], 20)
+    assert long.len() == 4 && long[1].kind == .Ellipsis && long[2].index == 2 && long[3].kind == .Current
+    assert document_trail(["one.md", "two.md", "three.md", "four.md"], 80)[1].kind == .Past
+}

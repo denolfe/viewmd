@@ -1,0 +1,558 @@
+namespace bviewmd
+
+/// Block-tag boundary marker: survives the whitespace collapse, then becomes a newline.
+priv const BLOCK_BREAK: u8 = 1u8
+
+/// One piece of an HTML block: text, an image, or a link that owns its children.
+pub struct HSeg {
+    kind: HKind,
+    text: str = "",
+    alt: str = "",
+    src: str = "",
+    children: Vec<HSeg> = [],
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum HKind { Text, Image, Link }
+
+/// Text, images and links of an HTML block. Block tags end lines; other tags vanish.
+pub fn html_segments(input: str) -> Vec<HSeg> {
+    let s = mark_block_breaks(strip_dangerous(input))
+    let low = ascii_lower(s)
+    let stack: Vec<Vec<HSeg>> = [[]]
+    let hrefs: Vec<str> = []
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '<' {
+            i += 1
+            continue
+        }
+        let closing = i + 1 < s.len() && s.byte(i + 1) == '/'
+        let name_at = if closing { i + 2 } else { i + 1 }
+        let name_end = word_end(low, name_at)
+        let name = low[name_at..name_end].clone()
+        let gt = find_from(s, ">", name_end)
+        if (name != "a" && name != "img") || gt == NOT_FOUND {
+            i += 1
+            continue
+        }
+        if i > last { stack[stack.len() - 1].push(HSeg { kind: .Text, text: s[last..i].clone() }) }
+        let attrs = s[name_end..gt].clone()
+        if name == "img" {
+            stack[stack.len() - 1].push(HSeg { kind: .Image, alt: get_attr(attrs, "alt", false), src: get_attr(attrs, "src", false) })
+        } else if !closing {
+            hrefs.push(get_attr(attrs, "href", false))
+            stack.push([])
+        } else if stack.len() > 1 {
+            close_link(mut stack, mut hrefs)
+        }
+        i = gt + 1
+        last = i
+    }
+    if last < s.len() { stack[stack.len() - 1].push(HSeg { kind: .Text, text: s[last..s.len()].clone() }) }
+    while stack.len() > 1 { close_link(mut stack, mut hrefs) }
+    finalize(stack[0])
+}
+
+/// viewmd's `htmlToMarkdown`: inline tags become markdown, block tags become markdown blocks.
+pub fn html_to_markdown(html: str) -> str {
+    let s = strip_dangerous(html)
+    s = sub_singles(s, "img")
+    s = sub_pairs(s, ["a"])
+    s = sub_pairs(s, ["strong", "b"])
+    s = sub_pairs(s, ["em", "i"])
+    s = sub_pairs(s, ["code"])
+    s = sub_pairs(s, ["h1", "h2", "h3", "h4", "h5", "h6"])
+    s = sub_pairs(s, ["ol"])
+    s = sub_pairs(s, ["ul"])
+    s = sub_pairs(s, ["li"])
+    s = sub_pairs(s, ["p"])
+    s = sub_singles(s, "br")
+    s = sub_singles(s, "hr")
+    s = decode_entities(strip_tags(s))
+    while s.contains("\n\n\n") { s = s.replace("\n\n\n", "\n\n") }
+    s.trim().clone()
+}
+
+/// An HTML block with headings or lists, which viewmd lifts back into markdown.
+pub fn has_block_markdown(html: str) -> bool {
+    let low = ascii_lower(html)
+    let i: u64 = 0
+    while i < low.len() {
+        if low.byte(i) == '<' {
+            let name = low[i + 1..word_end(low, i + 1)].clone()
+            if name == "ul" || name == "ol" || name == "li" || is_heading_tag(name) { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// A block that is one `<img>` tag (optionally followed by `</img>`).
+pub fn is_img_only(html: str) -> bool {
+    let s = html.trim().clone()
+    let low = ascii_lower(s)
+    if !low.starts_with("<img") || word_end(low, 1) != 4 { return false }
+    let gt = find_from(s, ">", 4)
+    if gt == NOT_FOUND { return false }
+    let rest = low[gt + 1..low.len()].trim().clone()
+    rest.is_empty() || rest == "</img>"
+}
+
+/// `<details` at the start of the block, with more openers than closers in it.
+pub fn opens_details(html: str) -> bool {
+    let low = ascii_lower(html.trim())
+    low.starts_with("<details") && word_end(low, 1) == 8 && details_balance(html) > 0
+}
+
+/// Openers minus closers of `<details>` in the block.
+pub fn details_balance(html: str) -> i64 {
+    let low = ascii_lower(html)
+    let n: i64 = 0
+    let i: u64 = 0
+    while i < low.len() {
+        if low.byte(i) == '<' {
+            if word_end(low, i + 1) == i + 8 && has_at(low, i + 1, "details") { n += 1 }
+            if has_at(low, i, "</details>") { n -= 1 }
+        }
+        i += 1
+    }
+    n
+}
+
+/// Inner text of the first `<summary>`, trimmed; empty when there is none.
+pub fn details_summary(html: str) -> str {
+    let low = ascii_lower(html)
+    let at = find_tag(low, "summary", 0)
+    if at == NOT_FOUND { return "" }
+    let gt = find_from(low, ">", at)
+    if gt == NOT_FOUND { return "" }
+    let close = find_from(low, "</summary>", gt + 1)
+    if close == NOT_FOUND { return "" }
+    html[gt + 1..close].trim().clone()
+}
+
+/// Value of attribute `name`: quoted, or (unless `quoted_only`) bare up to space or `>`.
+pub fn get_attr(attrs: str, name: str, quoted_only: bool) -> str {
+    let low = ascii_lower(attrs)
+    let at: u64 = 0
+    while true {
+        let k = find_from(low, name, at)
+        if k == NOT_FOUND { return "" }
+        at = k + 1
+        if k > 0 && is_word_char(low.byte(k - 1)) { continue }
+        let j = skip_spaces(low, k + name.len())
+        if j >= low.len() || low.byte(j) != '=' { continue }
+        j = skip_spaces(low, j + 1)
+        if j >= low.len() { continue }
+        let q = attrs.byte(j)
+        if q == '"' || q == '\'' {
+            let end = j + 1
+            while end < attrs.len() && attrs.byte(end) != q { end += 1 }
+            if end >= attrs.len() { continue }
+            return attrs[j + 1..end].clone()
+        }
+        if quoted_only { continue }
+        let end = j
+        while end < attrs.len() && !is_space_char(attrs.byte(end)) && attrs.byte(end) != '>' { end += 1 }
+        if end > j { return attrs[j..end].clone() }
+    }
+    ""
+}
+
+/// `&amp;`-style names viewmd knows, and decimal or `#x` hex references.
+pub fn decode_entities(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '&' {
+            let semi = find_from(s, ";", i + 1)
+            if semi != NOT_FOUND {
+                let body = s[i + 1..semi].clone()
+                let cp = entity_code(body)
+                if cp != NOT_FOUND {
+                    let _ = out.push_scalar(if cp > 0x10ffff { 0xfffdu32 } else { cp.to_u32() })
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn close_link(mut stack: Vec<Vec<HSeg>>, mut hrefs: Vec<str>) {
+    let children = stack.pop() ?? []
+    let href = hrefs.pop() ?? ""
+    stack[stack.len() - 1].push(HSeg { kind: .Link, src: href, children })
+}
+
+/// Normalizes text pieces, merges neighbors, and trims the ends of the list.
+priv fn finalize(segs: Vec<HSeg>) -> Vec<HSeg> {
+    let out: Vec<HSeg> = []
+    for seg in segs {
+        let s = match seg.kind {
+            .Text => HSeg { kind: .Text, text: normalize_text(seg.text) },
+            .Link => HSeg { kind: .Link, src: seg.src.clone(), children: finalize(seg.children) },
+            .Image => seg.clone(),
+        }
+        let n = out.len()
+        if s.kind == .Text && n > 0 && out[n - 1].kind == .Text {
+            out[n - 1].text.push(s.text)
+            continue
+        }
+        out.push(move s)
+    }
+    if !out.is_empty() && out[0].kind == .Text { out[0].text = out[0].text.trim_start().clone() }
+    let n = out.len()
+    if n > 0 && out[n - 1].kind == .Text { out[n - 1].text = out[n - 1].text.trim_end().clone() }
+    let kept: Vec<HSeg> = []
+    for s in out { if !(s.kind == .Text && s.text.is_empty()) { kept.push(s.clone()) } }
+    kept
+}
+
+/// Strips tags, decodes entities, collapses whitespace runs, and turns block marks into newlines.
+priv fn normalize_text(raw: str) -> str {
+    let s = decode_entities(strip_tags(raw))
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if is_space_char(c) || c == BLOCK_BREAK {
+            let brk = false
+            while i < s.len() && (is_space_char(s.byte(i)) || s.byte(i) == BLOCK_BREAK) {
+                if s.byte(i) == BLOCK_BREAK { brk = true }
+                i += 1
+            }
+            out.push_byte(if brk { '\n' } else { ' ' })
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// `<br>`, `<hr>` and closing block tags become `BLOCK_BREAK`.
+priv fn mark_block_breaks(s: str) -> str {
+    let low = ascii_lower(s)
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '<' {
+            let end = block_break_end(low, i)
+            if end != NOT_FOUND {
+                out.push_byte(BLOCK_BREAK)
+                i = end
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// End of a `<br\s*/?\s*>`, `<hr\s*/?\s*>` or `</block\s*>` tag at `i`, else `NOT_FOUND`.
+priv fn block_break_end(low: str, i: u64) -> u64 {
+    if i + 1 < low.len() && low.byte(i + 1) == '/' {
+        let name_end = word_end(low, i + 2)
+        let name = low[i + 2..name_end].clone()
+        let known = false
+        for b in ["p", "h1", "h2", "h3", "h4", "h5", "h6", "div", "section", "article", "li", "ul", "ol", "tr", "blockquote"] { if b == name { known = true } }
+        if !known { return NOT_FOUND }
+        let j = skip_spaces(low, name_end)
+        return if j < low.len() && low.byte(j) == '>' { j + 1 } else { NOT_FOUND }
+    }
+    let name_end = word_end(low, i + 1)
+    let name = low[i + 1..name_end].clone()
+    if name != "br" && name != "hr" { return NOT_FOUND }
+    let j = skip_spaces(low, name_end)
+    if j < low.len() && low.byte(j) == '/' { j = skip_spaces(low, j + 1) }
+    if j < low.len() && low.byte(j) == '>' { j + 1 } else { NOT_FOUND }
+}
+
+/// Drops `<script>`/`<style>` elements with their contents, and comments.
+priv fn strip_dangerous(s: str) -> str {
+    let low = ascii_lower(s)
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if has_at(low, i, "<!--") {
+            let end = find_from(low, "-->", i + 4)
+            if end != NOT_FOUND {
+                i = end + 3
+                continue
+            }
+        }
+        if s.byte(i) == '<' {
+            let name_end = word_end(low, i + 1)
+            let name = low[i + 1..name_end].clone()
+            if name == "script" || name == "style" {
+                let gt = find_from(low, ">", name_end)
+                let close = if gt == NOT_FOUND { NOT_FOUND } else { find_from(low, "</${name}>", gt + 1) }
+                if close != NOT_FOUND {
+                    i = close + name.len() + 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Removes every `<tag ...>` and `</tag>` that starts with a letter.
+priv fn strip_tags(s: str) -> str {
+    if !s.contains("<") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '<' {
+            let at = if i + 1 < s.len() && s.byte(i + 1) == '/' { i + 2 } else { i + 1 }
+            if at < s.len() && is_alpha_char(s.byte(at)) {
+                let gt = find_from(s, ">", at)
+                if gt != NOT_FOUND {
+                    i = gt + 1
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Replaces each `<name ...>inner</name>` (lazy, first closer) with its markdown.
+priv fn sub_pairs(s: str, names: [str]) -> str {
+    let low = ascii_lower(s)
+    let out = ""
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '<' {
+            let name_end = word_end(low, i + 1)
+            let name = low[i + 1..name_end].clone()
+            let known = false
+            for n in names { if n == name { known = true } }
+            let gt = if known { find_from(low, ">", name_end) } else { NOT_FOUND }
+            let close = if gt == NOT_FOUND { NOT_FOUND } else { find_from(low, "</${name}>", gt + 1) }
+            if close != NOT_FOUND {
+                out.push(s[last..i])
+                out.push(pair_markdown(name, s[name_end..gt].clone(), s[gt + 1..close].clone()))
+                i = close + name.len() + 3
+                last = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(s[last..s.len()])
+    out
+}
+
+priv fn pair_markdown(name: str, attrs: str, inner: str) -> str {
+    if name == "a" {
+        let href = get_attr(attrs, "href", false)
+        return if href.is_empty() { inner.trim().clone() } else { "[${inner.trim()}](${href})" }
+    }
+    if name == "strong" || name == "b" { return "**${inner}**" }
+    if name == "em" || name == "i" { return "*${inner}*" }
+    if name == "code" { return "`${inner}`" }
+    if is_heading_tag(name) {
+        let level = (name.byte(1) - '0').to_u64()
+        return "\n\n${"#".repeat(level)} ${inner.trim()}\n\n"
+    }
+    if name == "ol" || name == "ul" { return "\n\n${list_items(inner, name == "ol")}\n" }
+    if name == "li" { return "- ${inner.trim()}\n" }
+    "\n\n${inner.trim()}\n\n"
+}
+
+/// `<li>` items of a list as `N. item` or `- item` lines.
+priv fn list_items(inner: str, ordered: bool) -> str {
+    let low = ascii_lower(inner)
+    let out = ""
+    let n: u64 = 0
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < inner.len() {
+        let at = find_tag(low, "li", i)
+        if at == NOT_FOUND { break }
+        let gt = find_from(low, ">", at)
+        let close = if gt == NOT_FOUND { NOT_FOUND } else { find_from(low, "</li>", gt + 1) }
+        if close == NOT_FOUND { break }
+        n += 1
+        out.push(inner[last..at])
+        out.push(if ordered { "${n}. " } else { "- " })
+        out.push(inner[gt + 1..close].trim())
+        out.push("\n")
+        i = close + 5
+        last = i
+    }
+    out.push(inner[last..inner.len()])
+    out
+}
+
+/// Replaces `<img ...>` with `![alt](src)`, `<br>` with a hard break, `<hr>` with a rule.
+priv fn sub_singles(s: str, name: str) -> str {
+    let low = ascii_lower(s)
+    let out = ""
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < s.len() {
+        let at = find_tag(low, name, i)
+        if at == NOT_FOUND { break }
+        let name_end = at + 1 + name.len()
+        let gt = find_from(low, ">", name_end)
+        if gt == NOT_FOUND { break }
+        let attrs_end = if gt > name_end && low.byte(gt - 1) == '/' { gt - 1 } else { gt }
+        let between = low[name_end..attrs_end].clone()
+        let ok = name == "img" || between.trim().is_empty()
+        if !ok {
+            i = at + 1
+            continue
+        }
+        out.push(s[last..at])
+        if name == "img" {
+            let attrs = s[name_end..attrs_end].clone()
+            let src = get_attr(attrs, "src", false)
+            if !src.is_empty() { out.push("![${get_attr(attrs, "alt", false)}](${src})") }
+        } else if name == "br" {
+            out.push("  \n")
+        } else {
+            out.push("\n\n---\n\n")
+        }
+        i = gt + 1
+        last = i
+    }
+    out.push(s[last..s.len()])
+    out
+}
+
+/// Next `<name` at or after `from` whose name ends there (`\b`), else `NOT_FOUND`.
+priv fn find_tag(low: str, name: str, from: u64) -> u64 {
+    let at = from
+    while true {
+        let k = find_from(low, "<${name}", at)
+        if k == NOT_FOUND { return NOT_FOUND }
+        if word_end(low, k + 1) == k + 1 + name.len() { return k }
+        at = k + 1
+    }
+    NOT_FOUND
+}
+
+priv fn entity_code(body: str) -> u64 {
+    if body.starts_with("#x") && body.len() > 2 {
+        let v: u64 = 0
+        for k in 2..body.len() {
+            let d = hex_val(body.byte(k))
+            if d == NOT_FOUND { return NOT_FOUND }
+            v = std.num.min(v * 16 + d, 0x110000)
+        }
+        return v
+    }
+    if body.starts_with("#") && body.len() > 1 {
+        let v: u64 = 0
+        for k in 1..body.len() {
+            let c = body.byte(k)
+            if c < '0' || c > '9' { return NOT_FOUND }
+            v = std.num.min(v * 10 + (c - '0').to_u64(), 0x110000)
+        }
+        return v
+    }
+    if body == "amp" { return 0x26 }
+    if body == "lt" { return 0x3c }
+    if body == "gt" { return 0x3e }
+    if body == "quot" { return 0x22 }
+    if body == "apos" { return 0x27 }
+    if body == "nbsp" { return 0x20 }
+    NOT_FOUND
+}
+
+priv fn hex_val(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    NOT_FOUND
+}
+
+priv fn is_heading_tag(name: str) -> bool {
+    name.len() == 2 && name.byte(0) == 'h' && name.byte(1) >= '1' && name.byte(1) <= '6'
+}
+
+/// End of the word (`[A-Za-z0-9_]*`) starting at `at`.
+priv fn word_end(s: str, at: u64) -> u64 {
+    let k = at
+    while k < s.len() && is_word_char(s.byte(k)) { k += 1 }
+    k
+}
+
+priv fn skip_spaces(s: str, at: u64) -> u64 {
+    let k = at
+    while k < s.len() && is_space_char(s.byte(k)) { k += 1 }
+    k
+}
+
+priv fn find_from(hay: str, needle: str, from: u64) -> u64 {
+    if needle.len() == 0 || hay.len() < needle.len() { return NOT_FOUND }
+    let k = from
+    while k + needle.len() <= hay.len() {
+        if has_at(hay, k, needle) { return k }
+        k += 1
+    }
+    NOT_FOUND
+}
+
+/// ASCII-only lowercase, so byte offsets match the original.
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for k in 0..s.len() {
+        let c = s.byte(k)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_word_char(c: u8) -> bool { is_alpha_char(c) || (c >= '0' && c <= '9') || c == '_' }
+priv fn is_alpha_char(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn is_space_char(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// Whether `lit` occurs at byte `i`; compares bytes, so `i` need not be a char boundary.
+priv fn has_at(s: str, i: u64, lit: str) -> bool {
+    if i + lit.len() > s.len() { return false }
+    for k in 0..lit.len() { if s.byte(i + k) != lit.byte(k) { return false } }
+    true
+}
+
+/// How an HTML block renders. `Closed` ends `closed` open `<details>` and renders nothing.
+@derive(Copy, std.Eq, std.Show)
+pub enum RawKind { Closed, Open, Lift, Image, Html }
+
+/// viewmd's order: `<details>` closers and openers, then blocks lifted to markdown, then
+/// image-only blocks, then plain HTML. `open` holds the depth count of each open `<details>`.
+pub fn classify_raw(mut open: Vec<i64>, html: str) -> (RawKind, u64) {
+    if !open.is_empty() {
+        let bal = details_balance(html)
+        for d in mut open { d += bal }
+        let closed: u64 = 0
+        while !open.is_empty() && open[open.len() - 1] <= 0 {
+            open.truncate(open.len() - 1)
+            closed += 1
+        }
+        if closed > 0 { return (.Closed, closed) }
+    }
+    if opens_details(html) {
+        open.push(1)
+        return (.Open, 0)
+    }
+    if has_block_markdown(html) { return (.Lift, 0) }
+    if is_img_only(html) { return (.Image, 0) }
+    (.Html, 0)
+}

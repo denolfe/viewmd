@@ -1,0 +1,171 @@
+namespace bviewmd
+
+/// Where a link goes, as viewmd's `classifyHref` sorts it: a heading in this document, a
+/// markdown file (with an optional heading), or nowhere the viewer follows.
+@derive(std.Eq, std.Show)
+pub enum LinkTarget {
+    Anchor { id: str },
+    File { path: str, anchor: str },
+    Ignore,
+}
+
+/// Classifies `href` from a document in directory `dir`. `has_dir` is false for piped input,
+/// whose relative links cannot resolve.
+pub fn classify_href(href: str, dir: str, has_dir: bool, flavor: std.path.PathFlavor = std.path.host_flavor()) -> LinkTarget {
+    if href.starts_with("#") { return .Anchor { id: slugify(percent_decode(href[1..href.len()].clone())) } }
+    if has_scheme(href) || href.starts_with("//") { return .Ignore }
+    let (raw, frag) = match (try href.find("#")) {
+        .Ok(at) => (href[0..at].clone(), href[at + 1..href.len()].clone()),
+        .Err(_) => (href.clone(), ""),
+    }
+    if raw.is_empty() { return .Ignore }
+    let path = percent_decode(raw)
+    let lower = path.lower()
+    if !lower.ends_with(".md") && !lower.ends_with(".markdown") { return .Ignore }
+    if path.starts_with("/") || !has_dir { return .Ignore }
+    let anchor = if frag.is_empty() { "" } else { slugify(percent_decode(frag)) }
+    .File { path: resolve_path(dir, path, flavor), anchor }
+}
+
+/// viewmd's heading id: lowercase, keep `a-z`, digits, spaces and `-`, trim, spaces to `-`.
+pub fn slugify(text: str) -> str {
+    let lower = text.lower()
+    let bs: [u8] = lower
+    let kept = std.bytes.Bytes.new()
+    for b in bs {
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || is_ws(b) { kept.push_byte(b) }
+    }
+    // Trim, then turn each run of whitespace into one `-`.
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    for b in kept.view_of() {
+        if is_ws(b) {
+            gap = out.len() > 0
+            continue
+        }
+        if gap { out.push_byte('-') }
+        gap = false
+        out.push_byte(b)
+    }
+    let s: Option<str> = try out.to_str()
+    s ?? ""
+}
+
+/// Ids of the headings in order; repeats get `-2`, `-3` and so on, an empty slug `section`.
+pub fn heading_ids(toc: Vec<TocEntry>) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = std.Set.new<str>()
+    // The next suffix to try per slug. Suffixes tried for a slug only rise and taken ids stay
+    // taken, so resuming here gives the ids a search from `-2` would.
+    let next = std.Map.new<str, u64>()
+    for e in toc {
+        let base = slugify(e.raw)
+        if base.is_empty() { base = "section" }
+        let id = base.clone()
+        if seen.contains(id) {
+            let n = next.lookup(base) ?? 2
+            id = "${base}-${n}"
+            while seen.contains(id) {
+                n += 1
+                id = "${base}-${n}"
+            }
+            next.insert(base, n + 1)
+        }
+        seen.insert(id.clone())
+        out.push(id)
+    }
+    out
+}
+
+/// `path` against directory `base`; an absolute `path` stands on its own.
+pub fn resolve_path(base: str, path: str, flavor: std.path.PathFlavor = std.path.host_flavor()) -> str {
+    std.path.normalize_in(flavor, std.path.join_in(flavor, base, path))
+}
+
+/// The directory of `path`, for resolving its relative links.
+pub fn dir_of(path: str, flavor: std.path.PathFlavor = std.path.host_flavor()) -> str {
+    let dir: Option<str> = try std.path.parent_in(flavor, path)
+    match dir {
+        .Some(d) if !d.is_empty() => d,
+        _ => ".",
+    }
+}
+
+/// `decodeURIComponent`, or `s` unchanged when a `%` escape is malformed or not UTF-8.
+priv fn percent_decode(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let bs: [u8] = s
+    let i: u64 = 0
+    while i < bs.len {
+        if bs[i] != '%' {
+            out.push_byte(bs[i])
+            i += 1
+            continue
+        }
+        if i + 2 >= bs.len { return s.clone() }
+        let hi = hex_val(bs[i + 1])
+        let lo = hex_val(bs[i + 2])
+        if hi > 15 || lo > 15 { return s.clone() }
+        out.push_byte((hi * 16 + lo).to_u8())
+        i += 3
+    }
+    let decoded: Option<str> = try out.to_str()
+    decoded ?? s.clone()
+}
+
+/// A URL scheme: a letter, then letters, digits, `+`, `.` or `-`, then `:`.
+priv fn has_scheme(href: str) -> bool {
+    let bs: [u8] = href
+    if bs.len == 0 || !is_alpha(bs[0]) { return false }
+    for i in 1..bs.len {
+        let b = bs[i]
+        if b == ':' { return true }
+        if !is_alpha(b) && !(b >= '0' && b <= '9') && b != '+' && b != '.' && b != '-' { return false }
+    }
+    false
+}
+
+priv fn is_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8 }
+
+/// One label of the trail: `index` is its place in the back stack, which a click returns to.
+@derive(Copy, std.Eq, std.Show)
+pub enum CrumbKind { Current, Back, Past, Ellipsis }
+
+@derive(std.Eq, std.Show)
+pub struct Crumb {
+    label: str,
+    kind: CrumbKind,
+    index: u64,
+}
+
+pub const TRAIL_SEP: str = " › "
+
+/// viewmd's trail: document labels, origin first. When the chain is wider than `max_w`, the
+/// middle folds into one `…`, keeping the first label and the last two.
+pub fn document_trail(labels: Vec<str>, max_w: u64) -> Vec<Crumb> {
+    let n = labels.len()
+    let full: Vec<Crumb> = []
+    let w: u64 = 0
+    for i in 0..n {
+        let label = if labels[i].is_empty() { "<untitled>" } else { labels[i].clone() }
+        w += cols(label) + (if i > 0 { cols(TRAIL_SEP) } else { 0 })
+        let kind: CrumbKind = if i + 1 == n { .Current } else if i + 2 == n { .Back } else { .Past }
+        full.push(Crumb { label, kind, index: i })
+    }
+    if n <= 3 || w <= max_w { return full }
+    [full[0].clone(), Crumb { label: "…", kind: .Ellipsis, index: 0 }, full[n - 2].clone(), full[n - 1].clone()]
+}
+
+/// The `Pen.link` of the run under cell `(row, col)`, or 0.
+pub fn link_at(d: Doc, row: u64, col: u64) -> u32 {
+    if row >= d.line_count() { return 0u32 }
+    let (from, to) = d.line_range(row)
+    let c: u64 = 0
+    for k in from..to {
+        let w = cols(d.runs[k].text)
+        if col >= c && col < c + w { return d.runs[k].pen.link }
+        c += w
+    }
+    0u32
+}
